@@ -4113,6 +4113,20 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 		   vif_count);
 	seq_printf(m, "irqs: event=%llu fault=%llu\n",
 		   wfo_event_irqs, wfo_fault_irqs);
+	{
+		unsigned int core;
+
+		for (core = 0; core < 2; core++) {
+			struct pe_probe_core_stats st;
+
+			if (!pe_probe_get_core_stats(core, &st))
+				seq_printf(m, "pe%u_util: util_permille=%u busy_ns=%u win_ns=%u uptime_ms=%u hb=%u prid=%08x\n",
+					   core, st.util_permille,
+					   st.busy_cycles, st.window_cycles,
+					   st.uptime_ms, st.heartbeat,
+					   st.cp0_prid);
+		}
+	}
 	seq_printf(m, "tx: submitted=%llu completed=%llu occupied=%u full=%llu prod=%u ba_refreshes=%llu stops=%llu wakes=%llu\n",
 		   pe->tx_submitted, pe->tx_completed, pe->tx_occupied,
 		   pe->tx_full, pe->tx_producer, pe->ba_refreshes,

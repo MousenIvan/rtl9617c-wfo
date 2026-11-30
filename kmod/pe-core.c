@@ -36,6 +36,79 @@ static void pe_probe_core_stop(struct pe_probe *pe)
 	udelay(1000);
 }
 
+static struct pe_probe *pe_engines[2];
+static unsigned int pe_engine_users[2];
+static DEFINE_MUTEX(pe_engine_lock);
+static DEFINE_SPINLOCK(pe_fault_lock);
+static u32 pe_fault_notify_address;
+
+static void pe_probe_read_stats_locked(const struct pe_probe *pe_engine,
+				       struct pe_probe_core_stats *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!pe_engine || !pe_engine->memory || !pe_engine->configured)
+		return;
+
+	out->configured = true;
+	dma_rmb();
+	{
+		const u8 *ctrl = pe_engine->memory + PE_PROBE_MAILBOX;
+		u32 magic = get_unaligned_le32(ctrl);
+		u32 fault = get_unaligned_le32(ctrl + 36);
+
+		out->fault = (fault != 0);
+		out->running = (magic == PE_PROBE_MAGIC && !out->fault);
+		out->cp0_prid = get_unaligned_le32(ctrl + 48 * 4);
+		out->heartbeat = get_unaligned_le32(ctrl + 150 * 4);
+		out->uptime_ms = get_unaligned_le32(ctrl + 151 * 4);
+		out->window_cycles = get_unaligned_le32(ctrl + 152 * 4);
+		out->busy_cycles = get_unaligned_le32(ctrl + 153 * 4);
+		out->util_permille = min_t(u32,
+					   get_unaligned_le32(ctrl + 154 * 4),
+					   1000U);
+	}
+}
+
+int pe_probe_get_core_stats(unsigned int core, struct pe_probe_core_stats *out)
+{
+	struct pe_probe *pe_engine;
+
+	if (core >= 2 || !out)
+		return -EINVAL;
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[core];
+	pe_probe_read_stats_locked(pe_engine, out);
+	mutex_unlock(&pe_engine_lock);
+	return pe_engine ? 0 : -ENODEV;
+}
+
+static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	struct pe_probe_core_stats st;
+	const char *state;
+	int len = 0;
+
+	if (pdev->id < 0 || pdev->id >= 2)
+		return -ENODEV;
+
+	pe_probe_get_core_stats((unsigned int)pdev->id, &st);
+	state = st.fault ? "fault" : (st.running ? "running" : "stopped");
+
+	len += sysfs_emit_at(buf, len, "state=%s\n", state);
+	len += sysfs_emit_at(buf, len, "mode=wifi_wfo\n");
+	len += sysfs_emit_at(buf, len, "cp0_prid=0x%08x\n", st.cp0_prid);
+	len += sysfs_emit_at(buf, len, "heartbeat=%u\n", st.heartbeat);
+	len += sysfs_emit_at(buf, len, "uptime_ms=%u\n", st.uptime_ms);
+	len += sysfs_emit_at(buf, len, "window_cycles=%u\n", st.window_cycles);
+	len += sysfs_emit_at(buf, len, "busy_cycles=%u\n", st.busy_cycles);
+	len += sysfs_emit_at(buf, len, "util_permille=%u\n", st.util_permille);
+	return len;
+}
+static DEVICE_ATTR_RO(stats);
+
 static void pe_probe_core_free(struct pe_probe *pe)
 {
 	unsigned int index, i;
@@ -60,6 +133,10 @@ static void pe_probe_core_free(struct pe_probe *pe)
 	if (pe->memory)
 		dma_free_coherent(&pe->device->dev, PE_PROBE_BYTES,
 				  pe->memory, pe->dma);
+	if (pe->stats_file && pe->device) {
+		device_remove_file(&pe->device->dev, &dev_attr_stats);
+		pe->stats_file = false;
+	}
 	if (pe->device)
 		platform_device_unregister(pe->device);
 	if (pe->ram)
@@ -111,6 +188,9 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 		pe->device = NULL;
 		return ret;
 	}
+	ret = device_create_file(&pe->device->dev, &dev_attr_stats);
+	if (!ret)
+		pe->stats_file = true;
 	ret = dma_coerce_mask_and_coherent(&pe->device->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
@@ -172,12 +252,6 @@ static int pe_probe_core_start(struct pe_probe *pe)
 	pe_probe_reset(pe, 0);
 	return 0;
 }
-
-static struct pe_probe *pe_engines[2];
-static unsigned int pe_engine_users[2];
-static DEFINE_MUTEX(pe_engine_lock);
-static DEFINE_SPINLOCK(pe_fault_lock);
-static u32 pe_fault_notify_address;
 
 void pe_probe_report_faults(void)
 {
@@ -370,9 +444,11 @@ int pe_probe_start(struct pe_probe *pe)
 	ret = read_poll_timeout(get_unaligned_le32, status,
 				status == PE_PROBE_MAGIC, 10, 100000, false,
 				pe->memory + PE_PROBE_MAILBOX);
-	if (ret)
+	if (ret) {
+		pe_probe_report_faults();
 		pr_err("rtl9617c-pe-radio: PE%u slot %u attach timeout (status=%08x)\n",
 		       pe->core, pe->slot, status);
+	}
 unlock:
 	mutex_unlock(&pe_engine_lock);
 	return ret;

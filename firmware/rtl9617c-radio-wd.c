@@ -9,6 +9,16 @@ struct packed_word { u32 value; } __attribute__((packed));
 #define REQUEST_BASE 0x4000
 #define MAILBOX_OFFSET 0x2000
 #define TX_BURST 8
+#define PE_PTP_TIMER_VA 0xb000e01cU
+#define PE_PTP_NS_MASK 0x3fffffffU
+#define PE_NS_PER_SEC 1000000000U
+#define PE_WIN_TARGET_NS 200000000U
+#define PE_PTP_POLL_DIV 2048U
+#define PE_CTRL_HEARTBEAT 150U
+#define PE_CTRL_UPTIME_MS 151U
+#define PE_CTRL_WIN_CYCLES 152U
+#define PE_CTRL_BUSY_CYCLES 153U
+#define PE_CTRL_UTIL_PERMILLE 154U
 /* NI queue metadata and private request lengths: lower16 bits are bytes. */
 #define NI_PREFIX_READY BIT(24)
 #include "rx-geometry.h"
@@ -152,7 +162,7 @@ static void __attribute__((section(".entry"), noinline)) rpq_event(volatile u32 
 }
 
 /* PE1 is the only RPQ consumer for a radio; publish the record before count. */
-static void pe_rpq_fault(u8 *memory, u32 reason, u32 info, u32 wd,
+static void __attribute__((section(".rxq"), noinline)) pe_rpq_fault(u8 *memory, u32 reason, u32 info, u32 wd,
 			 u32 report, u32 owner, u32 details, u32 consumer)
 {
 	volatile u32 *trace = (void *)(memory + RTL_AX_RPQ_FAULT_TRACE);
@@ -229,7 +239,7 @@ static u32 pe_report_id(u8 *memory, u32 report)
 	return owner - 1;
 }
 
-static void pe_rpq(volatile u32 *mailbox, u8 *memory)
+static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 {
 	if (!mailbox[68]) return;
 	volatile u32 *bar = (void *)mailbox[2];
@@ -745,6 +755,133 @@ static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *
 	if (released) mailbox[30] -= released;
 }
 
+static inline u32 wfo_hw_ns(void)
+{
+	return (*(volatile u32 *)PE_PTP_TIMER_VA) & PE_PTP_NS_MASK;
+}
+
+static inline u32 wfo_delta_ns(u32 now, u32 prev)
+{
+	return (now >= prev) ? (now - prev) : (now + PE_NS_PER_SEC - prev);
+}
+
+static u32 __attribute__((noinline)) wfo_calc_permille(u32 busy, u32 total)
+{
+	u32 p;
+
+	if (!total)
+		return 0;
+	if (busy >= total)
+		return 1000U;
+	if (busy <= 0x00400000U) {
+		p = (busy * 1000U) / total;
+	} else {
+		u32 t = total >> 8;
+
+		p = t ? (((busy >> 8) * 1000U) / t) : 0;
+	}
+	return p > 1000U ? 1000U : p;
+}
+
+static u32 __attribute__((section(".rxq"), noinline)) pe0_service_slot(
+	volatile u32 *mailbox, u8 *memory, const u32 *addresses, u32 *rx_poll_p,
+	u32 *win_busy, u32 *sample_now, u32 *have_now)
+{
+	u32 rd0 = mailbox[RTL_AX_RX_WORK_READ];
+	u32 wr0 = mailbox[RTL_AX_RX_WORK_WRITE];
+	u32 pr0 = mailbox[RTL_AX_RX_WORK_PROCESS];
+	u32 sub0 = mailbox[90];
+	u32 slot_tag = (((*(volatile u32 *)uncached(addresses[
+		*(u32 *)(memory + RTL_AX_RX_SLOT_MAP + mailbox[81] * 4)]) >> 16) & 8191) ==
+		(mailbox[82] == 8191 ? 1 : mailbox[82] + 1));
+
+	if (rd0 != wr0 || pr0 != wr0 || slot_tag) {
+		u32 t0 = wfo_hw_ns();
+		pe_rxq_batch(mailbox, addresses);
+		pe_rx_work_batch(mailbox, addresses);
+		if (mailbox[RTL_AX_RX_WORK_READ] != rd0 ||
+		    mailbox[RTL_AX_RX_WORK_WRITE] != wr0 ||
+		    mailbox[RTL_AX_RX_WORK_PROCESS] != pr0 ||
+		    mailbox[90] != sub0) {
+			u32 t1 = wfo_hw_ns();
+			u32 dt = wfo_delta_ns(t1, t0);
+			*sample_now = t1;
+			*have_now = 1;
+			if (dt < PE_WIN_TARGET_NS)
+				*win_busy += dt;
+			return 1;
+		}
+		return 0;
+	}
+	if (!(++(*rx_poll_p) & 15)) {
+		pe_rxq_batch(mailbox, addresses);
+		pe_rx_work_batch(mailbox, addresses);
+		if (mailbox[RTL_AX_RX_WORK_READ] != rd0 ||
+		    mailbox[RTL_AX_RX_WORK_WRITE] != wr0 ||
+		    mailbox[RTL_AX_RX_WORK_PROCESS] != pr0 ||
+		    mailbox[90] != sub0)
+			return 1;
+	}
+	return 0;
+}
+
+static u32 __attribute__((section(".rxq"), noinline)) pe1_check_hint(
+	volatile u32 *mailbox, u32 consumer)
+{
+	if (consumer != mailbox[8] ||
+	    mailbox[RTL_AX_TX_PUBLISH_WRITE] != mailbox[RTL_AX_TX_PUBLISH_READ] ||
+	    mailbox[38])
+		return 1;
+	if (mailbox[30] && (mailbox[47] || mailbox[46] != mailbox[45]))
+		return 1;
+	if (mailbox[68]) {
+		u32 rtag = mailbox[71] == 8191 ? 1 : mailbox[71] + 1;
+		u32 rinfo = *(volatile u32 *)uncached(mailbox[68] + mailbox[70] * RTL_AX_RPQ_BUFFER_BYTES);
+		if (((rinfo >> 16) & 8191) == rtag)
+			return 1;
+	}
+	if (mailbox[24] && !mailbox[47]) {
+		volatile u32 *ni = (void *)0xb0000000;
+		u32 epp_off = mailbox[114] - 0x7000;
+		u32 status_reg = (0x659c + ((epp_off >> 5) & ~3U)) / 4;
+		if ((ni[status_reg] >> ((epp_off >> 2) & 31)) & 255)
+			return 1;
+	}
+	return 0;
+}
+
+static void __attribute__((section(".rxq"), noinline)) wfo_telemetry_sample(
+	volatile u32 *control, u32 now_ns, u32 *win_start, u32 *prev_ns,
+	u32 *win_busy, u32 *fallback_loops)
+{
+	if (now_ns == *prev_ns) {
+		if (++(*fallback_loops) >= 200U) {
+			control[PE_CTRL_WIN_CYCLES] = 0;
+			control[PE_CTRL_BUSY_CYCLES] = 0;
+			control[PE_CTRL_UTIL_PERMILLE] = 0;
+			control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + 200U;
+			sync();
+			control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
+			*win_busy = 0;
+			*fallback_loops = 0;
+		}
+		return;
+	}
+	*prev_ns = now_ns;
+	*fallback_loops = 0;
+	u32 elapsed = wfo_delta_ns(now_ns, *win_start);
+	if (elapsed >= PE_WIN_TARGET_NS) {
+		control[PE_CTRL_WIN_CYCLES] = elapsed;
+		control[PE_CTRL_BUSY_CYCLES] = *win_busy;
+		control[PE_CTRL_UTIL_PERMILLE] = wfo_calc_permille(*win_busy, elapsed);
+		control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + (elapsed / 1000000U);
+		sync();
+		control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
+		*win_busy = 0;
+		*win_start = now_ns;
+	}
+}
+
 void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 {
 	u32 slot = 1;
@@ -764,9 +901,18 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 	__asm__ volatile("mfc0 %0, $16" : "=r"(cp0)); control[50] = cp0;
 	__asm__ volatile("mfc0 %0, $16, 1" : "=r"(cp0)); control[51] = cp0;
 	control[60] = *(volatile u32 *)0xb0020210;
+	control[PE_CTRL_HEARTBEAT] = 0;
+	control[PE_CTRL_UPTIME_MS] = 0;
+	control[PE_CTRL_WIN_CYCLES] = 0;
+	control[PE_CTRL_BUSY_CYCLES] = 0;
+	control[PE_CTRL_UTIL_PERMILLE] = 0;
+	sync();
 
 	control[0] = 0x50455744;
+	u32 win_start = wfo_hw_ns(), prev_ns = win_start, win_busy = 0;
+	u32 idle_polls = 0, fallback_loops = 0;
 	for (;;) {
+		u32 did_work = 0, sample_now = 0, have_now = 0;
 		slot ^= 1;
 		u32 generation = control[142 + slot];
 		/* Only a generation change publishes or withdraws a context. */
@@ -782,7 +928,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			control[144 + slot] = generation;
 		}
 		u32 context = contexts[slot];
-		if (!context) continue;
+		if (!context) goto next_slot;
 		volatile u32 *mailbox = (void *)context;
 		u8 *memory = (u8 *)mailbox - MAILBOX_OFFSET;
 		u32 first_consumer = mailbox[9], consumer = first_consumer;
@@ -796,7 +942,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		/* PE1 finishes its selected MPDUs before acknowledging a pause. */
 		if (!mailbox[80] && !(command & 1) && command != commands[slot]) {
 			pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
-			if (mailbox[RTL_AX_TX_PUBLISH_READ] != mailbox[RTL_AX_TX_PUBLISH_WRITE]) continue;
+			if (mailbox[RTL_AX_TX_PUBLISH_READ] != mailbox[RTL_AX_TX_PUBLISH_WRITE]) goto next_slot;
 			staged_arm[slot] = 0;
 		}
 #endif
@@ -830,23 +976,22 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		volatile u32 *owners = (void *)(memory + RTL_AX_NI_OWNERS);
 #endif
 		if (!(command & 1)) {
-			continue;
+			goto next_slot;
 		}
 #ifdef PE_UPLINK
 		if (mailbox[80]) {
-			const u32 *addresses = local.rx_addresses[slot];
-			/* PE0 owns capture, ordering, NI submission and payload recycling. */
-			if (mailbox[RTL_AX_RX_WORK_READ] != mailbox[RTL_AX_RX_WORK_WRITE] ||
-			    ((*(volatile u32 *)uncached(addresses[
-			        *(u32 *)(memory + RTL_AX_RX_SLOT_MAP + mailbox[81] * 4)]) >> 16) & 8191) ==
-			        (mailbox[82] == 8191 ? 1 : mailbox[82] + 1) || !(++rx_poll[slot] & 15))
-				pe_rxq_batch(mailbox, addresses);
-			pe_rx_work_batch(mailbox, addresses);
-			continue;
+			did_work = pe0_service_slot(mailbox, memory, local.rx_addresses[slot],
+						    &rx_poll[slot], &win_busy, &sample_now, &have_now);
+			goto next_slot;
 		}
 		/* PE1 serializes notifications from both cores on SOFT1. */
 		if (mailbox[RTL_AX_RX_EVENT_CONTEXT])
 			pe_event_flush(uncached(mailbox[RTL_AX_RX_EVENT_CONTEXT]));
+		u32 rp0 = mailbox[70], rec0 = mailbox[29], sent0 = mailbox[28];
+		u32 comp0 = mailbox[45], rpt0 = mailbox[75], swq0 = mailbox[38];
+		u32 pw0 = mailbox[RTL_AX_TX_PUBLISH_WRITE], pr0 = mailbox[RTL_AX_TX_PUBLISH_READ];
+		u32 pe1_hint = pe1_check_hint(mailbox, consumer);
+		u32 t0 = pe1_hint ? wfo_hw_ns() : 0;
 #endif
 		pe_rpq(mailbox, memory);
 #ifndef PE_UPLINK
@@ -866,7 +1011,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		/* An idle non-offloaded radio still services reports and events,
 		 * but has no NI queues or selected requests to build/publish. */
 		if (!mailbox[24] && consumer == arm_producer &&
-		    mailbox[RTL_AX_TX_PUBLISH_READ] == mailbox[RTL_AX_TX_PUBLISH_WRITE]) continue;
+		    mailbox[RTL_AX_TX_PUBLISH_READ] == mailbox[RTL_AX_TX_PUBLISH_WRITE]) goto pe1_account;
 #endif
 		/* Acquire only the sampled ARM prefix; later arrivals wait for the
 		 * next turn's barrier instead of entering this batch unsynchronized. */
@@ -1028,6 +1173,19 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 				}
 			}
 		}
+	pe1_account:
+		if (mailbox[70] != rp0 || mailbox[29] != rec0 || consumer != first_consumer ||
+		    mailbox[RTL_AX_TX_PUBLISH_WRITE] != pw0 || mailbox[RTL_AX_TX_PUBLISH_READ] != pr0 ||
+		    mailbox[38] != swq0 || mailbox[28] != sent0 || mailbox[45] != comp0 || mailbox[75] != rpt0) {
+			if (pe1_hint) {
+				sample_now = wfo_hw_ns();
+				have_now = 1;
+				u32 dt = wfo_delta_ns(sample_now, t0);
+				if (dt < PE_WIN_TARGET_NS)
+					win_busy += dt;
+			}
+			did_work = 1;
+		}
 #else
 		if (publish) {
 			sync();
@@ -1037,5 +1195,15 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			sync();
 		}
 #endif
+	next_slot:
+		if (did_work) {
+			idle_polls = 0;
+			wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
+					     &win_start, &prev_ns, &win_busy, &fallback_loops);
+		} else if (++idle_polls >= PE_PTP_POLL_DIV) {
+			idle_polls = 0;
+			wfo_telemetry_sample(control, wfo_hw_ns(),
+					     &win_start, &prev_ns, &win_busy, &fallback_loops);
+		}
 	}
 }

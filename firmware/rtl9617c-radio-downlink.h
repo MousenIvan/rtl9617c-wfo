@@ -53,7 +53,7 @@ static void ni_peer_add(volatile u32 *mailbox, u8 *memory, u32 macid)
 	}
 }
 
-static void __attribute__((noinline)) ni_enqueue(
+static void __attribute__((section(".rxq"), noinline)) ni_enqueue(
 	volatile u32 *mailbox, u8 *memory, u32 queue, u32 head, u32 tail, u32 count, u32 bytes, u32 now)
 {
 	u32 *batch = (void *)(memory + RTL_AX_TX_AMSDU_QUEUES + queue * 16);

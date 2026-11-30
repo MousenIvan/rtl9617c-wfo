@@ -23,10 +23,12 @@ def check(path):
             raise ValueError('invalid executable section')
         for at in range(0, size, 4):
             word = struct.unpack_from('<I', data, offset + at)[0]
-            if word >> 26 in (0x1c, 0x1f):
+            op = word >> 26
+            func = word & 0x3f
+            if op in (0x1c, 0x1f) or (op == 0 and func in (0x30, 0x31, 0x32, 0x33, 0x34, 0x36)):
                 failures.append(f'0x{address + at:08x}: 0x{word:08x}')
     if failures:
-        raise ValueError('unvalidated PE SPECIAL2/SPECIAL3 instruction(s):\n' + '\n'.join(failures))
+        raise ValueError('unvalidated PE instruction(s):\n' + '\n'.join(failures))
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ SHARED_INC := ../include
 KERN_INC_OPT := $(if $(wildcard $(LINUX_DIR)/include/linux/rtl9617c-qm-layout.h),-I$(LINUX_DIR)/include,)
 
 CFLAGS := --target=mipsel-none-elf -march=mips32 -msoft-float \
-          -mno-abicalls -fno-pic -G0 \
+          -mno-abicalls -fno-pic -G0 -mno-check-zero-division \
           -ffreestanding -fno-builtin -fno-stack-protector \
           -fomit-frame-pointer -O2 -DPE_UPLINK \
           -I$(PE_INC) $(KERN_INC_OPT) -idirafter $(SHARED_INC) \

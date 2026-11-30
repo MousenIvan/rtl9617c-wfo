@@ -18,13 +18,25 @@
 #define PE_PROBE_MAILBOX	0x2000
 #define PE_PROBE_MAGIC		0x50455744U
 
+struct pe_probe_core_stats {
+	bool configured;
+	bool running;
+	bool fault;
+	u32 cp0_prid;
+	u32 heartbeat;
+	u32 uptime_ms;
+	u32 window_cycles;
+	u32 busy_cycles;
+	u32 util_permille;
+};
+
 struct pe_probe {
 	struct platform_device *device;
 	void __iomem *reset, *atu, *ram, *debug;
 	void *memory;
 	dma_addr_t dma;
 	u32 reset_saved, ram_saved, staging[8], entries[6][7], reset_mask;
-	bool configured, staging_saved, attached, fault_reported;
+	bool configured, staging_saved, attached, fault_reported, stats_file;
 	unsigned int slot, core;
 };
 
@@ -35,5 +47,6 @@ void pe_probe_free(struct pe_probe *pe);
 void *pe_probe_engine_memory(struct pe_probe *pe);
 void pe_probe_fault_notify(u32 address);
 void pe_probe_report_faults(void);
+int pe_probe_get_core_stats(unsigned int core, struct pe_probe_core_stats *out);
 
 #endif
