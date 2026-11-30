@@ -1,0 +1,11 @@
+*.bin
+*.elf
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+*.su
+.*.cmd
+.tmp_versions/
