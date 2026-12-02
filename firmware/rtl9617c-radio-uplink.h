@@ -90,6 +90,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_frame(
 	if (wd & BIT(23)) offset += 4;
 	if ((wd >> 24 & 15) || (info & 0xc000) != 0xc000 ||
 	    written > 12288 || offset + bytes > written || bytes < 54) return 0;
+	if ((buffer[offset] & 0x0c) != 0x08) return 0;
+	*length = 1;
 	u32 crypto = *(u32 *)(buffer + 16);
 	if (!(crypto & BIT(2)) || crypto & (BIT(1) | BIT(9) | BIT(10))) return 0;
 	u8 *data = rx_prefix(prefix, buffer + offset, 10);
@@ -164,14 +166,15 @@ static inline void __attribute__((always_inline)) rx_ethernet_move(u8 *out, cons
 static inline u32 __attribute__((always_inline)) rx_cpu_epp_peak(volatile u32 *ni)
 {
 	u32 peak = 0;
-	/* Stock ca_ni_rx_poll uses STATUS0's CPU0 byte to skip empty COS queues. */
-	u32 active = ni[0x659c / 4] & 255;
+	/* STATUS0 carries 4 x 8 COS non-empty bits for ARM CPU0..3. */
+	u32 active = ni[0x659c / 4];
 #pragma clang loop unroll(disable)
-	for (u32 cos = 0; cos < 8; cos++) {
-		if (!(active & BIT(cos))) continue;
-		u32 wr = ni[0x7000 / 4 + cos];
-		u32 rd = ni[0x7100 / 4 + cos];
+	for (u32 voq = 0; active; voq++, active >>= 1) {
+		if (!(active & 1)) continue;
+		u32 wr = ni[0x7000 / 4 + voq];
+		u32 rd = ni[0x7100 / 4 + voq];
 		u32 used = ((wr - rd) & RTL_QM_EPP_RING_MASK) / RTL_QM_COMMAND_BYTES;
+		if (!used) used = RTL_QM_EPP_ENTRIES;
 		if (used > peak) peak = used;
 	}
 	return peak;
@@ -228,9 +231,9 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	if ((ni[0x2300 / 4] & (BIT(31) | BIT(13))) != (BIT(31) | BIT(13)) ||
 	    !(ni[0x38c4 / 4] & BIT(31))) return 0;
 	u32 prefix[10], sub_prefix[9];
-	u8 *wire; u32 length, macid;
+	u8 *wire; u32 length = 0, macid;
 	u32 header = rx_frame(mailbox, buffer, &wire, &length, &macid, prefix);
-	if (!header) { mailbox[107]++; return 0; }
+	if (!header) { if (length) mailbox[107]++; return 0; }
 	u8 *frame = (u8 *)prefix + ((u32)wire & 3);
 	u32 client = !!(frame[1] & 2);
 	u32 tid = frame[24] & 15, amsdu = frame[24] & 0x80;
@@ -357,14 +360,19 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_needs_arm_barr
 {
 	u32 type = (wd >> 24) & 15;
 	if (type) return !(BIT(type) & (BIT(1) | BIT(8) | BIT(10)));
+	u32 crypto = *(u32 *)(buffer + 16);
+	if (crypto & BIT(9)) return 0;
 	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
 		((wd >> 28) & 7) * 16 + (wd & BIT(23) ? 4 : 0);
+	u32 len = wd & 0x3fff;
+	/* Foreign unicast frames (A1_MATCH=0) cannot update our STA state. */
+	if (len >= 10 && !(crypto & BIT(0)) && !(buffer[offset + 4] & 1))
+		return 0;
 	u32 fc = buffer[offset] & 0xfc;
-	/* Complete, unprotected group Beacons neither enter QoS reorder nor
-	 * change unicast peer PS. Leave fragments and other management fenced. */
-	if (fc == 0x80 && (wd & 0x3fff) >= 40 &&
-	    (buffer[offset + 4] & 1) && !(buffer[offset + 1] & 0x47) &&
-	    !(buffer[offset + 22] & 15)) return 0;
+	/* Unprotected, unfragmented Beacons and Probe Req/Resp neither enter
+	 * QoS reorder nor change unicast peer PS. */
+	if ((fc == 0x80 || fc == 0x40 || fc == 0x50) && len >= 24 &&
+	    !(buffer[offset + 1] & 0x47) && !(buffer[offset + 22] & 15)) return 0;
 	/* Stock control dispatch handles BAR/PS-Poll separately. These four
 	 * control subtypes do not advance receive PN/SN or peer PS state. */
 	return fc != 0xb4 && fc != 0xc4 && fc != 0xd4 && fc != 0x94;
@@ -586,7 +594,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 		}
 	}
 	u32 reorder = 0, owner = ((item & RTL_AX_RX_WORK_OLD) && type == 8) || physts_skip ?
-		RX_ARM_DONE : software_only ? 0 : rx_uplink(mailbox, buffer, buffer_dma, &reorder, batch);
+		RX_ARM_DONE : (software_only || type) ? 0 : rx_uplink(mailbox, buffer, buffer_dma, &reorder, batch);
 	/* NI congestion retains the untouched head until the next completion
 	 * poll, rather than feeding the same congested path through ARM. */
 	if (owner == RX_NI_BUSY) return 0;

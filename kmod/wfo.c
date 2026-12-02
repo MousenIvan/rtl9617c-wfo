@@ -580,6 +580,7 @@ static void wfo_event_release(struct wfo_pe *pe)
 	free_irq(wfo_fault_irq, wfo_event_radios);
 	disable_irq(wfo_event_irq);
 	writel(0, wfo_event_soft);
+	irq_update_affinity_hint(wfo_event_irq, NULL);
 	free_irq(wfo_event_irq, wfo_event_radios);
 	iounmap(wfo_event_soft);
 	wfo_event_soft = NULL;
@@ -638,6 +639,8 @@ static int wfo_event_prepare(struct wfo_pe *pe)
 			free_irq(wfo_event_irq, wfo_event_radios);
 			goto unmap;
 		}
+		if (cpu_online(2))
+			irq_set_affinity_and_hint(wfo_event_irq, cpumask_of(2));
 		enable_irq(wfo_fault_irq);
 		enable_irq(wfo_event_irq);
 		pe_probe_fault_notify(WFO_PE_SOFTIRQ_FAULT);
@@ -2037,15 +2040,25 @@ static void wfo_flush(void *wfo_ctx, bool drop)
 
 static void wfo_tx_slots_release(struct wfo_pe *pe)
 {
+	unsigned long flags;
 	unsigned int id;
 
 	for (id = 0; id < WFO_PE_TX_ENTRIES; id++) {
-		if (!pe->tx_slots[id].skb)
+		struct wfo_pe_tx_slot slot;
+
+		spin_lock_irqsave(&pe->lock, flags);
+		if (!pe->tx_slots[id].skb) {
+			spin_unlock_irqrestore(&pe->lock, flags);
 			continue;
-		wfo_tx_unmap(pe, &pe->tx_slots[id]);
-		pe->host_ops->free_tx_skb(pe->host_ctx, pe->tx_slots[id].skb);
+		}
+		slot = pe->tx_slots[id];
 		pe->tx_slots[id].skb = NULL;
 		pe->tx_slots[id].mapping = NULL;
+		__clear_bit(id, pe->tx_pending);
+		spin_unlock_irqrestore(&pe->lock, flags);
+
+		wfo_tx_unmap(pe, &slot);
+		pe->host_ops->free_tx_skb(pe->host_ctx, slot.skb);
 	}
 }
 
@@ -3745,6 +3758,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 	unsigned long flags;
 	unsigned int macid;
 	u32 last;
+	int ret;
 
 	pe->host_ops->quiesce_irq_napi(pe->host_ctx);
 
@@ -3756,31 +3770,50 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 
 	cancel_delayed_work_sync(&pe->traffic_work);
 	cancel_delayed_work_sync(&pe->credit_poll);
+	/* Kill tx_tasklet before cancelling tx_batch_timer so a running
+	 * tasklet cannot re-arm the timer, then kill again after dispatch.
+	 */
+	tasklet_kill(&pe->tx_tasklet);
 	hrtimer_cancel(&pe->tx_batch_timer);
 	cancel_work_sync(&pe->tx_batch_dispatch);
 	tasklet_kill(&pe->tx_tasklet);
 	atomic_set(&pe->txq_schedule, 0);
 	pe->tx_tail_deadline = 0;
-	cancel_work_sync(&pe->ps_work);
 
 	if (READ_ONCE(pe->tx_active))
 		wfo_tx_pause(pe);
 
 	wfo_dma_pause(pe);
-	read_poll_timeout(wfo_read32, last,
-			  !(last & (GENMASK(11, 8) | BIT(16) | BIT(17))),
-			  10, 100000, false, pe, R_AX_HAXI_DMA_BUSY1);
-	read_poll_timeout(wfo_read32, last, !(last & 3),
-			  10, 100000, false, pe, R_AX_HAXI_DMA_BUSY3);
+	ret = read_poll_timeout(wfo_read32, last,
+				!(last & (GENMASK(11, 8) | BIT(16) | BIT(17))),
+				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY1);
+	if (ret) {
+		dev_warn(pe->host_dma_dev,
+			 "wfo radio%u TX DMA pause timed out (busy1=0x%08x)\n",
+			 pe->slot, last);
+		usleep_range(1000, 2000);
+	}
+	ret = read_poll_timeout(wfo_read32, last, !(last & 3),
+				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY3);
+	if (ret) {
+		dev_warn(pe->host_dma_dev,
+			 "wfo radio%u RX DMA pause timed out (busy3=0x%08x)\n",
+			 pe->slot, last);
+		usleep_range(1000, 2000);
+	}
 
+	/* Stop both PE0 (RX) and PE1 (TX) and detach shared IRQs before
+	 * cancelling deferred work or releasing any SKBs / DMA buffers.
+	 */
 	wfo_rx_context_stop(pe);
-	wfo_tx_slots_release(pe);
 	if (READ_ONCE(pe->tx_active)) {
 		WRITE_ONCE(pe->tx_active, false);
 		wfo_sync_host_state(pe);
 		pe_probe_stop(&pe->tx);
 	}
 	wfo_event_release(pe);
+	cancel_delayed_work_sync(&pe->work);
+	cancel_work_sync(&pe->ps_work);
 
 	if (pe->tx.memory) {
 		for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++)
@@ -3789,7 +3822,10 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 				wfo_route_peer(pe, macid, false);
 	}
 	wfo_vifs_release(pe);
+	/* Drains and stops NI VP DMA / L3QM before RX/TX buffers are freed. */
 	wfo_ni_release(pe);
+
+	wfo_tx_slots_release(pe);
 	wfo_tx_dma_free(pe);
 	wfo_rx_buffers_free(pe);
 	if (pe->pe_forward) {
@@ -3840,12 +3876,11 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 	pe->traffic_peer = 0;
 	pe->traffic_busy = false;
 
-	pe->host_ops->wake_queues(pe->host_ctx);
-
 	if (restore_host) {
 		pe->host_ops->restore_irq(pe->host_ctx);
 		wfo_dma_resume(pe);
 	}
+	pe->host_ops->wake_queues(pe->host_ctx);
 }
 
 static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
@@ -3941,6 +3976,14 @@ static void wfo_free_radio(void *wfo_ctx)
 		return;
 	if (READ_ONCE(pe->attached))
 		wfo_cleanup(pe, true);
+	cancel_delayed_work_sync(&pe->traffic_work);
+	cancel_delayed_work_sync(&pe->credit_poll);
+	tasklet_kill(&pe->tx_tasklet);
+	hrtimer_cancel(&pe->tx_batch_timer);
+	cancel_work_sync(&pe->tx_batch_dispatch);
+	tasklet_kill(&pe->tx_tasklet);
+	cancel_delayed_work_sync(&pe->work);
+	cancel_work_sync(&pe->ps_work);
 	pe_probe_free(&pe->rx);
 	pe_probe_free(&pe->tx);
 	if (pe->ni_dev)

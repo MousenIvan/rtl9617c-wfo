@@ -123,7 +123,10 @@ static void pe_probe_core_free(struct pe_probe *pe)
 					(index << 24) | BIT(31));
 		}
 		writel(pe->ram_saved, pe->ram);
-		pe_probe_reset(pe, pe->reset_saved & pe->reset_mask);
+		/* Keep the PE core held in reset after teardown; never un-reset
+		 * it before freeing its ATU/coherent DDR backing memory.
+		 */
+		pe_probe_core_stop(pe);
 	}
 	if (pe->staging_saved) {
 		for (i = 1; i < 8; i++)
