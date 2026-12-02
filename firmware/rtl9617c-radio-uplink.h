@@ -251,6 +251,15 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	u32 replay = pn_high < last_high ||
 		(pn_high == last_high && pn_low <= (pending ? batch->pn_low : state[1]));
 	if (out_of_order) {
+		u32 order = ((macid * 16 + tid) << 12) | expected;
+		u32 key = BIT(23) | (mailbox[RTL_AX_RX_WORK_PROCESS] << 24) | order;
+		u8 *memory = (u8 *)mailbox - MAILBOX_OFFSET;
+		/* This untouched head passed the complete protocol walk before
+		 * starting this scan. Retry the gap without re-counting OOO. */
+		if (*(u32 *)(memory + RTL_AX_RX_REORDER_SEARCH) == key) {
+			*reorder = order;
+			return 0;
+		}
 		mailbox[109]++;
 		/* A retried MPDU already behind the BA head and accepted PN is
 		 * a duplicate. Recycle it without serializing fresh RX through ARM. */
@@ -259,17 +268,6 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 		if (((sequence - expected) & 4095) >= state[7]) return 0;
 	}
 	if (replay) { mailbox[110]++; return 0; }
-	if (out_of_order) {
-		u32 order = ((macid * 16 + tid) << 12) | expected;
-		u32 key = BIT(23) | (mailbox[RTL_AX_RX_WORK_PROCESS] << 24) | order;
-		u8 *memory = (u8 *)mailbox - MAILBOX_OFFSET;
-		/* This untouched head passed the complete protocol walk before
-		 * starting this scan. Retry the gap, not every A-MSDU subframe. */
-		if (*(u32 *)(memory + RTL_AX_RX_REORDER_SEARCH) == key) {
-			*reorder = order;
-			return 0;
-		}
-	}
 	struct { u32 addresses[3]; u32 range; } plan[63];
 	/* Stock retains two completed descriptors and requires more than two
 	 * free slots before each submission. The hardware read cursor alone
@@ -443,11 +441,13 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 		mailbox[RTL_AX_RX_HW_PRODUCER] = (bar[0x1218 / 4] >> 16) & 1023;
 	}
 	/* Finish PE0's known capture batch before giving an SN gap to ARM.
-	 * A full work ring must fall back so ARM can release its head. */
+	 * A full work ring must fall back so ARM can release its head.
+	 * 2.4G HE20/HT20 air retries take longer than 5G HE160. */
 	return ((write + 1) & 255) != mailbox[RTL_AX_RX_WORK_READ] &&
 		(write != mailbox[RTL_AX_RX_WORK_WRITE] ||
 		 mailbox[81] != mailbox[RTL_AX_RX_HW_PRODUCER] ||
-		 (u32)(bar[0xc438 / 4] - search[2]) < 4000);
+		 (u32)(bar[0xc438 / 4] - search[2]) <
+		 (mailbox[2] == 0xb2000000 ? 16000 : 4000));
 }
 
 static void __attribute__((noinline)) rx_status_poll(volatile u32 *mailbox)

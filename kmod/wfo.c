@@ -470,10 +470,15 @@ static inline void pe_rx_mb_write(struct wfo_pe *pe, unsigned int byte_off,
 	put_unaligned_le32(value, pe_rx_mb(pe) + byte_off);
 }
 
+static inline int wfo_work_cpu(void)
+{
+	return cpu_online(2) ? 2 : WORK_CPU_UNBOUND;
+}
+
 static void wfo_pe_wake(struct wfo_pe *pe)
 {
 	if (READ_ONCE(pe->running))
-		mod_delayed_work(system_wq, &pe->work, 0);
+		mod_delayed_work_on(wfo_work_cpu(), system_wq, &pe->work, 0);
 }
 
 /* Shared dual-radio SOFT1 (event) / SOFT0 (fault) interrupt controller */
@@ -549,7 +554,8 @@ static irqreturn_t wfo_event_interrupt(int irq, void *context)
 			    ps_buf != pe->ps_buffered_seen) {
 				pe->ps_ni_sent_seen = ni_sent;
 				pe->ps_buffered_seen = ps_buf;
-				schedule_work(&pe->ps_work);
+				queue_work_on(wfo_work_cpu(), system_wq,
+					      &pe->ps_work);
 			}
 		}
 	}
@@ -580,7 +586,6 @@ static void wfo_event_release(struct wfo_pe *pe)
 	free_irq(wfo_fault_irq, wfo_event_radios);
 	disable_irq(wfo_event_irq);
 	writel(0, wfo_event_soft);
-	irq_update_affinity_hint(wfo_event_irq, NULL);
 	free_irq(wfo_event_irq, wfo_event_radios);
 	iounmap(wfo_event_soft);
 	wfo_event_soft = NULL;
@@ -639,8 +644,6 @@ static int wfo_event_prepare(struct wfo_pe *pe)
 			free_irq(wfo_event_irq, wfo_event_radios);
 			goto unmap;
 		}
-		if (cpu_online(2))
-			irq_set_affinity_and_hint(wfo_event_irq, cpumask_of(2));
 		enable_irq(wfo_fault_irq);
 		enable_irq(wfo_event_irq);
 		pe_probe_fault_notify(WFO_PE_SOFTIRQ_FAULT);
@@ -1428,7 +1431,7 @@ resume:
 		pe->uplink_forwarded_seen = forwarded;
 	mutex_unlock(&pe->uplink_lock);
 	if (retry && READ_ONCE(pe->running))
-		queue_delayed_work(system_wq, &pe->work, 1);
+		queue_delayed_work_on(wfo_work_cpu(), system_wq, &pe->work, 1);
 }
 
 static void wfo_uplink_seed(struct wfo_pe *pe,
@@ -1815,7 +1818,7 @@ static void wfo_pe_work(struct work_struct *work)
 	more = pe_rx_mb_read(pe, 376) != pe_rx_mb_read(pe, 380);
 	more |= pe_tx_mb_read(pe, 292) != pe_tx_mb_read(pe, 296);
 	if (more && READ_ONCE(pe->running))
-		mod_delayed_work(system_wq, &pe->work, 0);
+		mod_delayed_work_on(wfo_work_cpu(), system_wq, &pe->work, 0);
 }
 
 static void wfo_tx_activity(struct wfo_pe *pe, unsigned int macid)
@@ -3755,6 +3758,8 @@ static void wfo_vif_down(void *wfo_ctx,
 
 static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 {
+	DECLARE_BITMAP(preload_save, RTL9617C_WFO_MAX_MACIDS);
+	DECLARE_BITMAP(swd_save, RTL9617C_WFO_MAX_MACIDS);
 	unsigned long flags;
 	unsigned int macid;
 	u32 last;
@@ -3845,6 +3850,11 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 	pe->tx_paused = false;
 	pe->tx_queues_stopped = false;
 	WRITE_ONCE(pe->tx_credit_wake, false);
+	bitmap_copy(preload_save, pe->preload_peers, RTL9617C_WFO_MAX_MACIDS);
+	bitmap_zero(swd_save, RTL9617C_WFO_MAX_MACIDS);
+	for_each_set_bit(macid, preload_save, RTL9617C_WFO_MAX_MACIDS)
+		if (READ_ONCE(pe->peer_short_wd[macid]))
+			__set_bit(macid, swd_save);
 	bitmap_zero(pe->tx_pending, WFO_PE_TX_ENTRIES);
 	bitmap_zero(pe->preload_peers, RTL9617C_WFO_MAX_MACIDS);
 	memset(pe->tx_producer_ring, 0, sizeof(pe->tx_producer_ring));
@@ -3879,6 +3889,18 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 	if (restore_host) {
 		pe->host_ops->restore_irq(pe->host_ctx);
 		wfo_dma_resume(pe);
+		for_each_set_bit(macid, preload_save, RTL9617C_WFO_MAX_MACIDS) {
+			bool had_swd = test_bit(macid, swd_save);
+
+			pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
+							0, had_swd ? 0xf0000000U : 0,
+							0, had_swd ? 0x1ffU : 0,
+							0, BIT(15) | (had_swd ? BIT(7) : 0),
+							0, 0,
+							0, had_swd ? BIT(14) : 0);
+		}
+		if (pe->edca_be_valid)
+			wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
 	}
 	pe->host_ops->wake_queues(pe->host_ctx);
 }
