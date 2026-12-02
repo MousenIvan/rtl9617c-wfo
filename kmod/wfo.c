@@ -991,6 +991,7 @@ static void wfo_uplink_arm(struct wfo_pe *pe)
 		for (tid = 0; tid < 16; tid++)
 			put_unaligned_le32(0, pe->uplink_states +
 					      (macid * 16 + tid) * 32);
+		put_unaligned_le32(0, pe->uplink_states + 0x10200 + macid * 4);
 		if (pe->peer_has_key[macid] && pe->peer_wifi_id[macid] &&
 		    pe->tx.memory &&
 		    get_unaligned_le32(pe->tx.memory + 0x11a00 + macid * 4))
@@ -1417,6 +1418,16 @@ static void wfo_uplink_sync(struct wfo_pe *pe)
 						       count,
 						       snapshot[5] - seen->msdus,
 						       snapshot[4] - seen->bytes);
+			if (pe->host_ops->rx_shortcut_rate) {
+				u32 rx_wd1 = get_unaligned_le32(pe->uplink_states +
+								0x10200 + macid * 4);
+
+				if (rx_wd1)
+					pe->host_ops->rx_shortcut_rate(pe->host_ctx,
+								       pe->peer_addr[macid],
+								       pe->peer_bssid[macid],
+								       macid, rx_wd1);
+			}
 			seen->frames = snapshot[3];
 			seen->bytes = snapshot[4];
 			seen->msdus = snapshot[5];
@@ -2476,6 +2487,9 @@ static void wfo_traffic_work(struct work_struct *work)
 
 	if (!READ_ONCE(pe->running) || !READ_ONCE(pe->tx_active))
 		return;
+	if (pe->uplink_armed && pe->rx.memory &&
+	    pe_rx_mb_read(pe, 384) != pe->uplink_forwarded_seen)
+		wfo_uplink_sync(pe);
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
 		struct wfo_pe_traffic_peer *p = &pe->traffic[macid];
 		struct rtl9617c_wfo_sta_caps caps = {};
@@ -3382,6 +3396,7 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 	mutex_lock(&pe->uplink_lock);
 	if (pe->uplink_states) {
 		put_unaligned_le32(0, pe->uplink_states + 0x10000 + macid * 4);
+		put_unaligned_le32(0, pe->uplink_states + 0x10200 + macid * 4);
 		dma_wmb();
 	}
 	pe->peer_has_key[macid] = added;
@@ -3467,6 +3482,7 @@ static void wfo_sta_remove(void *wfo_ctx, u8 macid)
 	mutex_lock(&pe->uplink_lock);
 	if (pe->uplink_states) {
 		put_unaligned_le32(0, pe->uplink_states + 0x10000 + macid * 4);
+		put_unaligned_le32(0, pe->uplink_states + 0x10200 + macid * 4);
 		dma_wmb();
 	}
 	pe->peer_has_key[macid] = false;

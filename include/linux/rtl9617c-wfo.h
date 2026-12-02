@@ -195,6 +195,8 @@ struct rtl9617c_wfo_host_ops {
 	int (*send_h2c_dctl_key_pn)(void *host_ctx, u8 macid, u8 keyidx,
 				    u64 pn);
 	void (*replay_state)(void *host_ctx);
+	void (*rx_shortcut_rate)(void *host_ctx, const u8 *sta_addr,
+				 const u8 *bssid, u8 macid, u32 rx_wd1);
 };
 
 struct rtl9617c_wfo_radio_info {

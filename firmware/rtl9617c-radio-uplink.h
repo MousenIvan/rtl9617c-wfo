@@ -163,7 +163,7 @@ static inline void __attribute__((always_inline)) rx_ethernet_move(u8 *out, cons
 	}
 }
 
-static inline u32 __attribute__((always_inline)) rx_cpu_epp_peak(volatile u32 *ni)
+static u32 __attribute__((section(".rxq"), noinline)) rx_cpu_epp_peak(volatile u32 *ni)
 {
 	u32 peak = 0;
 	/* STATUS0 carries 4 x 8 COS non-empty bits for ARM CPU0..3. */
@@ -171,10 +171,19 @@ static inline u32 __attribute__((always_inline)) rx_cpu_epp_peak(volatile u32 *n
 #pragma clang loop unroll(disable)
 	for (u32 voq = 0; active; voq++, active >>= 1) {
 		if (!(active & 1)) continue;
-		u32 wr = ni[0x7000 / 4 + voq];
+		/* Read RDPTR before WRPTR so concurrent ARM pops cannot make
+		 * (wr - rd) underflow to ~511, and double-check STATUS0 before
+		 * treating wr == rd as full rather than newly drained. */
 		u32 rd = ni[0x7100 / 4 + voq];
+		u32 wr = ni[0x7000 / 4 + voq];
 		u32 used = ((wr - rd) & RTL_QM_EPP_RING_MASK) / RTL_QM_COMMAND_BYTES;
-		if (!used) used = RTL_QM_EPP_ENTRIES;
+		if (!used && (ni[0x659c / 4] & BIT(voq))) {
+			u32 rd2 = ni[0x7100 / 4 + voq];
+			u32 wr2 = ni[0x7000 / 4 + voq];
+			used = ((wr2 - rd2) & RTL_QM_EPP_RING_MASK) / RTL_QM_COMMAND_BYTES;
+			if (!used && rd2 == rd && wr2 == wr && (ni[0x659c / 4] & BIT(voq)))
+				used = RTL_QM_EPP_ENTRIES;
+		}
 		if (used > peak) peak = used;
 	}
 	return peak;
@@ -199,7 +208,8 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_epp_retry(
  * batch. ARM only sees complete records and their matching global count. */
 struct rx_uplink_batch {
 	volatile u32 *state;
-	u32 next, pn_low, pn_high;
+	volatile u32 *rate_slot;
+	u32 next, pn_low, pn_high, rx_wd1;
 	u32 mpdus, msdus, rx_bytes, ni_bytes;
 };
 
@@ -215,6 +225,7 @@ static void __attribute__((section(".rxq"), noinline)) rx_uplink_publish(
 	state[1] = batch->pn_low; state[2] = batch->pn_high;
 	state[0] = BIT(31) | batch->next;
 	state[3] = accepted; state[4] += batch->rx_bytes; state[5] += batch->msdus;
+	*batch->rate_slot = batch->rx_wd1;
 	sync(); state[6] = generation + 1;
 	mailbox[96] += batch->msdus; mailbox[97] += batch->ni_bytes;
 	if ((previous ^ accepted) & ~1023U) pe_event(mailbox);
@@ -340,10 +351,12 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	if (!pending) {
 		rx_uplink_publish(mailbox, batch);
 		batch->state = state;
+		batch->rate_slot = (volatile u32 *)(states + 0x10200 + macid * 4);
 		batch->mpdus = batch->msdus = batch->rx_bytes = batch->ni_bytes = 0;
 	}
 	batch->next = (sequence + 1) & 4095;
 	batch->pn_low = pn_low; batch->pn_high = pn_high;
+	batch->rx_wd1 = *(u32 *)(buffer + 8);
 	batch->mpdus++; batch->msdus += frames;
 	batch->rx_bytes += length - 4; batch->ni_bytes += total_bytes;
 	(*(u32 *)((u8 *)mailbox - MAILBOX_OFFSET + RTL_AX_RX_PEER_BYTES + macid * 4)) += length - 4;
