@@ -960,10 +960,13 @@ static void wfo_uplink_activate_peer_locked(struct wfo_pe *pe,
 	dma_wmb();
 }
 
+static struct wfo_pe_vif_slot *wfo_vif_select_primary(struct wfo_pe *pe);
+
 static void wfo_uplink_arm(struct wfo_pe *pe)
 {
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
-	unsigned int macid, tid, i;
+	struct wfo_pe_vif_slot *primary;
+	unsigned int macid, tid;
 	u32 def_wid = 0;
 
 	if (!pe->ni_active || !pe->rx.memory || !pe->uplink_states)
@@ -972,12 +975,9 @@ static void wfo_uplink_arm(struct wfo_pe *pe)
 	mutex_lock(&pe->uplink_lock);
 	pe->ni_info.vp_read = rtl9617c_ni_wifi_vp_read(pe->ni_dev, pe->slot) &
 			      RTL_AX_NI_TX_MASK;
-	for (i = 0; i < ARRAY_SIZE(pe->vifs); i++) {
-		if (pe->vifs[i].valid && pe->vifs[i].wifi_id) {
-			def_wid = pe->vifs[i].wifi_id;
-			break;
-		}
-	}
+	primary = wfo_vif_select_primary(pe);
+	if (primary)
+		def_wid = primary->wifi_id;
 	pe->uplink_default_wifi_id = def_wid;
 
 	pe_rx_mb_write(pe, 356, lower_32_bits(pe->ni_info.uplink_dma));
@@ -1024,9 +1024,58 @@ static struct wfo_pe_vif_slot *wfo_vif_find(struct wfo_pe *pe,
 	return NULL;
 }
 
+static bool wfo_vif_better(const struct wfo_pe_vif_slot *cand,
+			   const struct wfo_pe_vif_slot *best)
+{
+	bool cand_ap = cand->iftype == RTL9617C_WFO_IFTYPE_AP;
+	bool best_ap = best->iftype == RTL9617C_WFO_IFTYPE_AP;
+
+	if (!best)
+		return true;
+	if (!!cand->wifi_id != !!best->wifi_id)
+		return !!cand->wifi_id;
+	if (cand_ap != best_ap)
+		return cand_ap;
+	return cand->mac_id < best->mac_id;
+}
+
+static struct wfo_pe_vif_slot *wfo_vif_select_primary(struct wfo_pe *pe)
+{
+	struct wfo_pe_vif_slot *best = NULL;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pe->vifs); i++) {
+		struct wfo_pe_vif_slot *slot = &pe->vifs[i];
+
+		if (!slot->valid)
+			continue;
+		if (!slot->wifi_id && slot->netdev) {
+			int wid = wfo_ni_wifi_id(pe, slot->netdev);
+
+			if (wid > 0)
+				slot->wifi_id = wid;
+		}
+		if (wfo_vif_better(slot, best))
+			best = slot;
+	}
+	return best;
+}
+
+static void wfo_vif_refresh_default(struct wfo_pe *pe)
+{
+	struct wfo_pe_vif_slot *primary = wfo_vif_select_primary(pe);
+	u32 def_wid = primary ? primary->wifi_id : 0;
+
+	pe->uplink_default_wifi_id = def_wid;
+	if (pe->uplink_armed && pe->rx.memory) {
+		pe_rx_mb_write(pe, 368, def_wid ?: 1);
+		dma_wmb();
+	}
+}
+
 static struct wfo_pe_vif_slot *wfo_vif_upsert(struct wfo_pe *pe,
 					      enum rtl9617c_wfo_iftype iftype,
-					      u8 mac_id, const u8 *addr,
+					      int mac_id, const u8 *addr,
 					      struct net_device *netdev)
 {
 	struct wfo_pe_vif_slot *slot = wfo_vif_find(pe, netdev, addr);
@@ -1044,19 +1093,20 @@ static struct wfo_pe_vif_slot *wfo_vif_upsert(struct wfo_pe *pe,
 			return NULL;
 		memset(slot, 0, sizeof(*slot));
 		slot->valid = true;
+		slot->mac_id = mac_id >= 0 ? mac_id : 0;
 		if (netdev) {
 			dev_hold(netdev);
 			slot->netdev = netdev;
 		}
+	} else if (mac_id >= 0) {
+		slot->mac_id = mac_id;
 	}
 	slot->iftype = iftype;
-	slot->mac_id = mac_id;
 	if (addr)
 		ether_addr_copy(slot->addr, addr);
 	wid = wfo_ni_wifi_id(pe, slot->netdev);
 	slot->wifi_id = wid > 0 ? wid : 0;
-	if (!pe->uplink_default_wifi_id && slot->wifi_id)
-		pe->uplink_default_wifi_id = slot->wifi_id;
+	wfo_vif_refresh_default(pe);
 	return slot;
 }
 
@@ -3522,8 +3572,10 @@ static void wfo_sta_assoc(void *wfo_ctx,
 		ether_addr_copy(pe->peer_bssid[macid], caps->bssid);
 		pe->peer_netdev[macid] = caps->netdev;
 
-		vslot = wfo_vif_upsert(pe, caps->iftype, 0, caps->bssid,
-				       caps->netdev);
+		vslot = wfo_vif_upsert(pe, caps->iftype,
+				       caps->iftype == RTL9617C_WFO_IFTYPE_STA ?
+				       (int)macid : -1,
+				       caps->bssid, caps->netdev);
 		wid = vslot ? (int)vslot->wifi_id : wfo_ni_wifi_id(pe, caps->netdev);
 		pe->peer_wifi_id[macid] = wid > 0 ? wid : 0;
 
@@ -3769,6 +3821,19 @@ static void wfo_vif_down(void *wfo_ctx,
 		if (vslot->netdev)
 			dev_put(vslot->netdev);
 		memset(vslot, 0, sizeof(*vslot));
+	}
+	wfo_vif_refresh_default(pe);
+	if (pe->tx.memory && vif->iftype == RTL9617C_WFO_IFTYPE_AP &&
+	    ether_addr_equal(pe->tx.memory + PE_PROBE_MAILBOX + 64,
+			     vif->addr)) {
+		struct wfo_pe_vif_slot *primary = wfo_vif_select_primary(pe);
+
+		if (primary && primary->iftype == RTL9617C_WFO_IFTYPE_AP)
+			memcpy(pe->tx.memory + PE_PROBE_MAILBOX + 64,
+			       primary->addr, ETH_ALEN);
+		else
+			eth_zero_addr(pe->tx.memory + PE_PROBE_MAILBOX + 64);
+		dma_wmb();
 	}
 }
 
@@ -4176,12 +4241,10 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 		seq_printf(m, "pe_enable: %u (inactive)\n", rtw89_pe_enable);
 		return 0;
 	}
+	primary_vif = wfo_vif_select_primary(pe);
 	for (i = 0; i < ARRAY_SIZE(pe->vifs); i++) {
-		if (!pe->vifs[i].valid)
-			continue;
-		vif_count++;
-		if (!primary_vif || (pe->vifs[i].wifi_id && !primary_vif->wifi_id))
-			primary_vif = &pe->vifs[i];
+		if (pe->vifs[i].valid)
+			vif_count++;
 	}
 	seq_printf(m, "slot: %u attached=%u running=%u tx_active=%u rx_owned=%u\n",
 		   pe->slot, READ_ONCE(pe->attached), READ_ONCE(pe->running),
