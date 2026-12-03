@@ -4,6 +4,8 @@
 
 **Realtek RTL9617C (Taurus) 开源 Wi-Fi 硬件卸载（WFO）加速器：多 SSID 全双工无线硬件加速，全源码构建零闭源固件**
 
+**简体中文** | [English](README_EN.md)
+
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Target: RTL9617C](https://img.shields.io/badge/Target-RTL9617C%20(Taurus)-brightgreen.svg)](https://github.com/crysister/rtl9617c-packages)
 [![Wi-Fi: rtw89 RTL8852CE / RTL8192XBE](https://img.shields.io/badge/Radios-RTL8852CE%20%7C%20RTL8192XBE-blueviolet.svg)](#核心卖点)
