@@ -25,6 +25,16 @@
 
 ---
 
+## 🖼️ 实机运行状态（天邑 TYFZA1 · 配合 `luci-app-rtl9617c-pe`）
+
+<div align="center">
+  <img src="docs/images/pe-wfo.png" alt="天邑 TYFZA1 双核 800 MHz PE0/PE1 无线硬件卸载 WFO 运行看板" width="95%" />
+  <br />
+  <sub>天邑 TYFZA1 实机运行：双核 800.0 MHz 无线 WFO 就绪，<code>phy0 / phy1</code> 2/2 射频已激活（<code>rtl9617c/pe-radio.bin</code>），PE0 负责上行 RX WFO、PE1 负责下行 TX WFO</sub>
+</div>
+
+---
+
 ## 🏗️ 数据面架构
 
 ```mermaid
