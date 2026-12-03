@@ -30,7 +30,7 @@
 ## 🖼️ Live Hardware Status (Tianyi TYFZA1 with `luci-app-rtl9617c-pe`)
 
 <div align="center">
-  <img src="docs/images/pe-wfo.png" alt="Tianyi TYFZA1 Dual 800 MHz PE0/PE1 Wi-Fi WFO Active Dashboard" width="95%" />
+  <img src="docs/images/en/pe-wfo.png" alt="Tianyi TYFZA1 Dual 800 MHz PE0/PE1 Wi-Fi WFO Active Dashboard" width="95%" />
   <br />
   <sub>Live Tianyi TYFZA1 capture: dual 800.0 MHz PE WFO active across <code>2 / 2</code> radios (<code>phy0, phy1</code> · <code>rtl9617c/pe-radio.bin</code>), with PE0 running RX Uplink WFO and PE1 running TX Downlink WFO</sub>
 </div>
