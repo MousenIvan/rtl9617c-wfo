@@ -12,6 +12,14 @@
 #define RTL9617C_PE_RADIO_FW		"rtl9617c/pe-radio.bin"
 #define RTL9617C_PE_FW_MAX_BYTES	0x8000U
 
+#define TAURUS_GLB_PEDIV_ADDR		0xf4320210UL
+#define TAURUS_GLB_FPLL0_OFF		0x30U
+#define TAURUS_PEDIV_FPLL_DIV_MASK	0x3fU
+#define TAURUS_PEDIV_FPLL_DIV_DEF	0x04U
+#define TAURUS_PEDIV_OFFLOAD_SEL_BIT	BIT(6)
+#define TAURUS_FPLL_RSTB_MASK		(0x3U << 10)
+#define TAURUS_RST_ALL_RCPU_MASK	(BIT(20) | BIT(21))
+
 static int pe_probe_access(struct pe_probe *pe, u32 command)
 {
 	u32 state;
@@ -34,6 +42,45 @@ static void pe_probe_core_stop(struct pe_probe *pe)
 	pe_probe_reset(pe, pe->reset_mask);
 	writel(readl(pe->ram) | BIT(5), pe->ram);
 	udelay(1000);
+}
+
+static void pe_probe_ensure_fpll_clk(struct pe_probe *pe)
+{
+	void __iomem *clk_regs;
+	u32 pediv, fpll0, rst;
+
+	clk_regs = ioremap(TAURUS_GLB_PEDIV_ADDR, 0x34);
+	if (!clk_regs)
+		return;
+
+	pediv = readl(clk_regs);
+	if (!(pediv & TAURUS_PEDIV_OFFLOAD_SEL_BIT))
+		goto out;
+
+	/*
+	 * Switch shared mux_pe from CPLL (div_c2f) back to FPLL (div_fpll)
+	 * only when FPLL is active and both Taroko RCPU cores are held in
+	 * reset so an active sibling PE is never glitched.
+	 */
+	fpll0 = readl(clk_regs + TAURUS_GLB_FPLL0_OFF);
+	rst = readl(pe->reset);
+	if (!(fpll0 & TAURUS_FPLL_RSTB_MASK) ||
+	    (rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
+		pr_warn("rtl9617c-pe-radio: PE%u keeping PEDIV.offload_sel=1 (fpll0=0x%08x rst=0x%08x)\n",
+			pe->core, fpll0, rst);
+		goto out;
+	}
+
+	if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK))
+		pediv |= TAURUS_PEDIV_FPLL_DIV_DEF;
+	pediv &= ~TAURUS_PEDIV_OFFLOAD_SEL_BIT;
+	writel(pediv, clk_regs);
+	readl(clk_regs);
+	udelay(20);
+	pr_info("rtl9617c-pe-radio: PE%u switched PE clock mux from CPLL to FPLL (PEDIV=0x%08x)\n",
+		pe->core, readl(clk_regs));
+out:
+	iounmap(clk_regs);
 }
 
 static struct pe_probe *pe_engines[2];
@@ -227,6 +274,7 @@ static int pe_probe_core_start(struct pe_probe *pe)
 
 	pe->configured = true;
 	pe_probe_core_stop(pe);
+	pe_probe_ensure_fpll_clk(pe);
 
 	bist = ioremap(0xf4320004, 4);
 	if (!bist)
