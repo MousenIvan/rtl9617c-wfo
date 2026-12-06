@@ -1688,7 +1688,7 @@ static void wfo_tx_free_one_defer(struct sk_buff *skb)
 		skb_orphan(skb);
 		nf_reset_ct(skb);
 		skb_ext_reset(skb);
-		skb_attempt_defer_free(skb);
+		dev_consume_skb_any(skb);
 		return;
 	}
 	dev_kfree_skb(skb);
@@ -1717,7 +1717,7 @@ static void wfo_tx_free_defer_list(struct list_head *free_list)
 			skb_orphan(skb);
 			nf_reset_ct(skb);
 			skb_ext_reset(skb);
-			skb_attempt_defer_free(skb);
+			dev_consume_skb_any(skb);
 			continue;
 		}
 		dev_kfree_skb(skb);
@@ -3238,11 +3238,6 @@ static bool wfo_wake_tx_queue(void *wfo_ctx, u8 macid, u8 ac, u8 tid,
 			unsigned int batch_us = READ_ONCE(pe->tx_batch_us) ?:
 						WFO_PE_HE160_TX_BATCH_US;
 
-			if (smp_processor_id() != WFO_PE_HE160_TX_BATCH_ALT_CPU &&
-			    !idle_cpu(WFO_PE_HE160_TX_BATCH_CPU) &&
-			    cpu_online(WFO_PE_HE160_TX_BATCH_ALT_CPU) &&
-			    idle_cpu(WFO_PE_HE160_TX_BATCH_ALT_CPU))
-				cpu = WFO_PE_HE160_TX_BATCH_ALT_CPU;
 			if (READ_ONCE(pe->traffic_peer) == macid &&
 			    READ_ONCE(pe->traffic[macid].mode) == 1 &&
 			    cpu_online(WFO_PE_HE160_TX_BATCH_ALT_CPU))
