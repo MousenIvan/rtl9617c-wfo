@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 
@@ -32,6 +33,7 @@ struct pe_probe_core_stats {
 
 struct pe_probe {
 	struct platform_device *device;
+	struct regmap *glb;
 	void __iomem *reset, *atu, *ram, *debug;
 	void *memory;
 	dma_addr_t dma;

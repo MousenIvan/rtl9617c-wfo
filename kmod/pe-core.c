@@ -6,12 +6,18 @@
  */
 #include <linux/export.h>
 #include <linux/firmware.h>
+#include <linux/mfd/syscon.h>
 #include <linux/slab.h>
 #include <linux/rtl9617c/pe_probe.h>
 
 #define RTL9617C_PE_RADIO_FW		"rtl9617c/pe-radio.bin"
+#define RTL9617C_PE_FW_MIN_BYTES	0x388U
 #define RTL9617C_PE_FW_MAX_BYTES	0x8000U
 
+#define TAURUS_GLB_BIST_OFF		0x004U
+#define TAURUS_GLB_RST_OFF		0x098U
+#define TAURUS_GLB_PEDIV_OFF		0x210U
+#define TAURUS_GLB_FPLL0_REG_OFF	0x240U
 #define TAURUS_GLB_PEDIV_ADDR		0xf4320210UL
 #define TAURUS_GLB_FPLL0_OFF		0x30U
 #define TAURUS_PEDIV_FPLL_DIV_MASK	0x3fU
@@ -19,6 +25,17 @@
 #define TAURUS_PEDIV_OFFLOAD_SEL_BIT	BIT(6)
 #define TAURUS_FPLL_RSTB_MASK		(0x3U << 10)
 #define TAURUS_RST_ALL_RCPU_MASK	(BIT(20) | BIT(21))
+
+static u32 pe_probe_read_reset(struct pe_probe *pe)
+{
+	u32 val = 0;
+
+	if (pe->glb) {
+		regmap_read(pe->glb, TAURUS_GLB_RST_OFF, &val);
+		return val;
+	}
+	return readl(pe->reset);
+}
 
 static int pe_probe_access(struct pe_probe *pe, u32 command)
 {
@@ -31,6 +48,14 @@ static int pe_probe_access(struct pe_probe *pe, u32 command)
 
 static void pe_probe_reset(struct pe_probe *pe, u32 bits)
 {
+	if (pe->glb) {
+		u32 val = 0;
+
+		regmap_update_bits(pe->glb, TAURUS_GLB_RST_OFF,
+				   pe->reset_mask, bits);
+		regmap_read(pe->glb, TAURUS_GLB_RST_OFF, &val);
+		return;
+	}
 	writel((readl(pe->reset) & ~pe->reset_mask) | bits, pe->reset);
 	readl(pe->reset);
 }
@@ -47,7 +72,33 @@ static void pe_probe_core_stop(struct pe_probe *pe)
 static void pe_probe_ensure_fpll_clk(struct pe_probe *pe)
 {
 	void __iomem *clk_regs;
-	u32 pediv, fpll0, rst;
+	u32 pediv = 0, fpll0 = 0, rst;
+
+	if (pe->glb) {
+		u32 mask = TAURUS_PEDIV_OFFLOAD_SEL_BIT, val = 0;
+
+		regmap_read(pe->glb, TAURUS_GLB_PEDIV_OFF, &pediv);
+		if (!(pediv & TAURUS_PEDIV_OFFLOAD_SEL_BIT))
+			return;
+		regmap_read(pe->glb, TAURUS_GLB_FPLL0_REG_OFF, &fpll0);
+		rst = pe_probe_read_reset(pe);
+		if (!(fpll0 & TAURUS_FPLL_RSTB_MASK) ||
+		    (rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
+			pr_warn("rtl9617c-pe-radio: PE%u keeping PEDIV.offload_sel=1 (fpll0=0x%08x rst=0x%08x)\n",
+				pe->core, fpll0, rst);
+			return;
+		}
+		if (!(pediv & TAURUS_PEDIV_FPLL_DIV_MASK)) {
+			mask |= TAURUS_PEDIV_FPLL_DIV_MASK;
+			val |= TAURUS_PEDIV_FPLL_DIV_DEF;
+		}
+		regmap_update_bits(pe->glb, TAURUS_GLB_PEDIV_OFF, mask, val);
+		regmap_read(pe->glb, TAURUS_GLB_PEDIV_OFF, &pediv);
+		udelay(20);
+		pr_info("rtl9617c-pe-radio: PE%u switched PE clock mux from CPLL to FPLL (PEDIV=0x%08x)\n",
+			pe->core, pediv);
+		return;
+	}
 
 	clk_regs = ioremap(TAURUS_GLB_PEDIV_ADDR, 0x34);
 	if (!clk_regs)
@@ -63,7 +114,7 @@ static void pe_probe_ensure_fpll_clk(struct pe_probe *pe)
 	 * reset so an active sibling PE is never glitched.
 	 */
 	fpll0 = readl(clk_regs + TAURUS_GLB_FPLL0_OFF);
-	rst = readl(pe->reset);
+	rst = pe_probe_read_reset(pe);
 	if (!(fpll0 & TAURUS_FPLL_RSTB_MASK) ||
 	    (rst & TAURUS_RST_ALL_RCPU_MASK) != TAURUS_RST_ALL_RCPU_MASK) {
 		pr_warn("rtl9617c-pe-radio: PE%u keeping PEDIV.offload_sel=1 (fpll0=0x%08x rst=0x%08x)\n",
@@ -85,6 +136,14 @@ out:
 
 static struct pe_probe *pe_engines[2];
 static unsigned int pe_engine_users[2];
+/*
+ * Lock ordering (strictly acyclic):
+ *   pe_lifecycle_lock -> kernfs (sysfs create/remove) -> pe_engine_lock -> pe_fault_lock
+ * stats_show() only takes pe_engine_lock, never pe_lifecycle_lock, and
+ * device_create_file()/device_remove_file()/platform_device_unregister() are
+ * never called while holding pe_engine_lock.
+ */
+static DEFINE_MUTEX(pe_lifecycle_lock);
 static DEFINE_MUTEX(pe_engine_lock);
 static DEFINE_SPINLOCK(pe_fault_lock);
 static u32 pe_fault_notify_address;
@@ -204,15 +263,21 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	unsigned int i, index;
 	int ret;
 
-	pe->reset = ioremap(0xf4320098, 4);
+	struct regmap *glb;
+
+	glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+	if (!IS_ERR(glb))
+		pe->glb = glb;
+	else
+		pe->reset = ioremap(0xf4320098, 4);
 	pe->reset_mask = BIT(18 + pe->core) | BIT(20 + pe->core);
 	pe->atu = ioremap(0x90300000 + pe->core * 0x100, 0x20);
 	pe->ram = ioremap(0x9030306c + pe->core * 8, 4);
 	pe->debug = ioremap(0x90303050, 8);
-	if (!pe->reset || !pe->atu || !pe->ram || !pe->debug)
+	if ((!pe->glb && !pe->reset) || !pe->atu || !pe->ram || !pe->debug)
 		return -ENOMEM;
 
-	pe->reset_saved = readl(pe->reset);
+	pe->reset_saved = pe_probe_read_reset(pe);
 	pe->ram_saved = readl(pe->ram);
 	for (i = 0; i < 8; i++)
 		pe->staging[i] = readl(pe->atu + i * 4);
@@ -276,13 +341,18 @@ static int pe_probe_core_start(struct pe_probe *pe)
 	pe_probe_core_stop(pe);
 	pe_probe_ensure_fpll_clk(pe);
 
-	bist = ioremap(0xf4320004, 4);
-	if (!bist)
-		return -ENOMEM;
-	bist_control = readl(bist);
-	writel(bist_control & ~BIT(18), bist);
-	readl(bist);
-	iounmap(bist);
+	if (pe->glb) {
+		regmap_update_bits(pe->glb, TAURUS_GLB_BIST_OFF, BIT(18), 0);
+		regmap_read(pe->glb, TAURUS_GLB_BIST_OFF, &bist_control);
+	} else {
+		bist = ioremap(0xf4320004, 4);
+		if (!bist)
+			return -ENOMEM;
+		bist_control = readl(bist);
+		writel(bist_control & ~BIT(18), bist);
+		readl(bist);
+		iounmap(bist);
+	}
 
 	for (index = 0; index < 6; index++) {
 		writel(input[index], pe->atu + 4);
@@ -349,6 +419,7 @@ void pe_probe_fault_notify(u32 address)
 int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 {
 	struct pe_probe *pe_engine;
+	bool new_engine = false;
 	size_t ctx_bytes;
 	unsigned long flags;
 	int ret;
@@ -360,25 +431,26 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 	pe->core = core;
 	ctx_bytes = core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
 
-	mutex_lock(&pe_engine_lock);
+	mutex_lock(&pe_lifecycle_lock);
 	pe_engine = pe_engines[core];
 	if (!pe_engine) {
 		pe_engine = kzalloc(sizeof(*pe_engine), GFP_KERNEL);
 		if (!pe_engine) {
 			ret = -ENOMEM;
-			goto unlock;
+			goto unlock_lifecycle;
 		}
 		pe_engine->core = core;
 		ret = pe_probe_core_alloc(pe_engine);
 		if (ret) {
 			pe_probe_core_free(pe_engine);
 			kfree(pe_engine);
-			pe_engine = NULL;
-			goto unlock;
+			goto unlock_lifecycle;
 		}
+		new_engine = true;
 	}
 
 	pe->device = pe_engine->device;
+	pe->glb = pe_engine->glb;
 	pe->reset = pe_engine->reset;
 	pe->atu = pe_engine->atu;
 	pe->ram = pe_engine->ram;
@@ -386,23 +458,26 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 	pe->memory = dma_alloc_coherent(&pe->device->dev, ctx_bytes,
 					&pe->dma, GFP_KERNEL);
 	if (!pe->memory) {
-		if (!pe_engine_users[core]) {
+		if (new_engine) {
 			pe_probe_core_free(pe_engine);
 			kfree(pe_engine);
-			pe_engine = NULL;
 		}
 		pe->device = NULL;
 		ret = -ENOMEM;
-		goto unlock;
+		goto unlock_lifecycle;
 	}
 	memset(pe->memory, 0, ctx_bytes);
-	pe_engine_users[core]++;
-	ret = 0;
-unlock:
+
+	mutex_lock(&pe_engine_lock);
 	spin_lock_irqsave(&pe_fault_lock, flags);
 	pe_engines[core] = pe_engine;
 	spin_unlock_irqrestore(&pe_fault_lock, flags);
+	pe_engine_users[core]++;
 	mutex_unlock(&pe_engine_lock);
+
+	ret = 0;
+unlock_lifecycle:
+	mutex_unlock(&pe_lifecycle_lock);
 	return ret;
 }
 
@@ -418,7 +493,7 @@ int pe_probe_start(struct pe_probe *pe)
 	if (!pe || pe->core >= 2 || !pe->memory)
 		return -EINVAL;
 
-	mutex_lock(&pe_engine_lock);
+	mutex_lock(&pe_lifecycle_lock);
 	pe_engine = pe_engines[pe->core];
 	if (!pe_engine) {
 		ret = -ENODEV;
@@ -433,7 +508,7 @@ int pe_probe_start(struct pe_probe *pe)
 			       RTL9617C_PE_RADIO_FW, ret);
 			goto unlock;
 		}
-		if (!fw->size || (fw->size & 3) ||
+		if (fw->size < RTL9617C_PE_FW_MIN_BYTES || (fw->size & 3) ||
 		    fw->size > RTL9617C_PE_FW_MAX_BYTES) {
 			pr_err("rtl9617c-pe-radio: invalid firmware size %zu\n",
 			       fw->size);
@@ -442,6 +517,7 @@ int pe_probe_start(struct pe_probe *pe)
 			goto unlock;
 		}
 
+		mutex_lock(&pe_engine_lock);
 		program = (const u32 *)fw->data;
 		memcpy(pe_engine->memory, fw->data, fw->size);
 		put_unaligned_le32(pe_fault_notify_address,
@@ -464,6 +540,7 @@ int pe_probe_start(struct pe_probe *pe)
 		dma_wmb();
 
 		ret = pe_probe_core_start(pe_engine);
+		mutex_unlock(&pe_engine_lock);
 		if (ret)
 			goto unlock;
 		ret = read_poll_timeout(get_unaligned_le32, status,
@@ -501,11 +578,11 @@ int pe_probe_start(struct pe_probe *pe)
 		       pe->core, pe->slot, status);
 	}
 unlock:
-	mutex_unlock(&pe_engine_lock);
+	mutex_unlock(&pe_lifecycle_lock);
 	return ret;
 }
 
-int pe_probe_stop(struct pe_probe *pe)
+static int pe_probe_stop_locked(struct pe_probe *pe)
 {
 	struct pe_probe *pe_engine;
 	u8 *control;
@@ -515,11 +592,9 @@ int pe_probe_stop(struct pe_probe *pe)
 	if (!pe || !pe->attached)
 		return 0;
 
-	mutex_lock(&pe_engine_lock);
 	pe_engine = pe_engines[pe->core];
 	if (!pe_engine) {
 		pe->attached = false;
-		mutex_unlock(&pe_engine_lock);
 		return 0;
 	}
 	control = pe_engine->memory + PE_PROBE_MAILBOX;
@@ -538,40 +613,76 @@ int pe_probe_stop(struct pe_probe *pe)
 	}
 	if (!ret)
 		pe->attached = false;
-	mutex_unlock(&pe_engine_lock);
+	return ret;
+}
+
+int pe_probe_stop(struct pe_probe *pe)
+{
+	int ret;
+
+	if (!pe || !pe->attached)
+		return 0;
+
+	mutex_lock(&pe_lifecycle_lock);
+	ret = pe_probe_stop_locked(pe);
+	mutex_unlock(&pe_lifecycle_lock);
 	return ret;
 }
 
 void pe_probe_free(struct pe_probe *pe)
 {
 	struct pe_probe *pe_engine;
+	struct pe_probe *detached_engine = NULL;
 	size_t ctx_bytes;
 	unsigned long flags;
+	int ret;
 
 	if (!pe || !pe->memory)
 		return;
-	if (pe_probe_stop(pe))
-		return;
+
+	mutex_lock(&pe_lifecycle_lock);
+	ret = pe_probe_stop_locked(pe);
+	if (ret) {
+		pr_warn("rtl9617c-pe-radio: PE%u slot %u stop failed (%d); continuing teardown\n",
+			pe->core, pe->slot, ret);
+		pe->attached = false;
+	}
 
 	ctx_bytes = pe->core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
 	mutex_lock(&pe_engine_lock);
 	pe_engine = pe_engines[pe->core];
-	dma_free_coherent(&pe->device->dev, ctx_bytes, pe->memory, pe->dma);
-	pe->memory = NULL;
-	if (pe_engine && !--pe_engine_users[pe->core]) {
+	if (pe_engine && pe_engine_users[pe->core] > 0 &&
+	    !--pe_engine_users[pe->core]) {
 		spin_lock_irqsave(&pe_fault_lock, flags);
 		pe_engines[pe->core] = NULL;
 		spin_unlock_irqrestore(&pe_fault_lock, flags);
-		pe_probe_core_free(pe_engine);
-		kfree(pe_engine);
+		detached_engine = pe_engine;
 	}
 	mutex_unlock(&pe_engine_lock);
+
+	/* Hold PE core in reset before releasing coherent DMA buffers */
+	if (detached_engine)
+		pe_probe_core_stop(detached_engine);
+
+	dma_free_coherent(&pe->device->dev, ctx_bytes, pe->memory, pe->dma);
+	pe->memory = NULL;
+	pe->device = NULL;
+
+	/* Free sysfs/platform device and core resources OUTSIDE pe_engine_lock */
+	if (detached_engine) {
+		pe_probe_core_free(detached_engine);
+		kfree(detached_engine);
+	}
+	mutex_unlock(&pe_lifecycle_lock);
 }
 
 void *pe_probe_engine_memory(struct pe_probe *pe)
 {
-	if (!pe || pe->core >= 2 || !pe_engines[pe->core])
+	struct pe_probe *pe_engine;
+
+	if (!pe || pe->core >= 2)
 		return NULL;
-	return pe_engines[pe->core]->memory;
+	pe_engine = READ_ONCE(pe_engines[pe->core]);
+	return pe_engine ? pe_engine->memory : NULL;
 }
 

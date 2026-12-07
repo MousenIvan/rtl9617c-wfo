@@ -1590,18 +1590,18 @@ done:
 
 static void wfo_rx_work_drain(struct wfo_pe *pe)
 {
-	u32 consumer = pe_rx_mb_read(pe, 380);
+	u32 consumer = pe_rx_mb_read(pe, 380) & (WFO_PE_RX_ENTRIES - 1);
 	u32 budget = 64;
 
-	while (budget-- && consumer != pe_rx_mb_read(pe, 376)) {
+	while (budget-- && consumer != (pe_rx_mb_read(pe, 376) & (WFO_PE_RX_ENTRIES - 1))) {
 		u32 work;
 
 		dma_rmb();
 		work = get_unaligned_le32(pe->rx.memory + RTL_AX_RX_ARM_RING +
-					  consumer * 4);
+					  (consumer & (WFO_PE_RX_ENTRIES - 1)) * 4);
 		if (work < WFO_PE_RX_ENTRIES)
 			wfo_rx_deliver(pe, work);
-		consumer = (consumer + 1) & 255;
+		consumer = (consumer + 1) & (WFO_PE_RX_ENTRIES - 1);
 		dma_wmb();
 		pe_rx_mb_write(pe, 380, consumer);
 	}
@@ -1801,17 +1801,17 @@ static void wfo_tx_report(struct wfo_pe *pe, const u8 *buffer,
 
 static void wfo_rx_forward_drain(struct wfo_pe *pe)
 {
-	u32 consumer = pe_tx_mb_read(pe, 296);
+	u32 consumer = pe_tx_mb_read(pe, 296) & (WFO_PE_RX_ENTRIES - 1);
 	u32 budget = 256;
 
-	while (budget-- && consumer != pe_tx_mb_read(pe, 292)) {
+	while (budget-- && consumer != (pe_tx_mb_read(pe, 292) & (WFO_PE_RX_ENTRIES - 1))) {
 		struct rtl9617c_wfo_rx_meta meta = {};
 		u8 *buffer;
 		u32 info, wd, written, bytes, offset, type;
 		bool old;
 
 		dma_rmb();
-		buffer = pe->pe_forward + consumer * WFO_PE_RPQ_BUFFER_BYTES;
+		buffer = pe->pe_forward + (consumer & (WFO_PE_RX_ENTRIES - 1)) * WFO_PE_RPQ_BUFFER_BYTES;
 		info = get_unaligned_le32(buffer);
 		wd = get_unaligned_le32(buffer + 4);
 		written = info & 0x3fff;
@@ -1838,7 +1838,7 @@ static void wfo_rx_forward_drain(struct wfo_pe *pe)
 		else
 			pe->pe_rx_delivered++;
 advance:
-		consumer = (consumer + 1) & 255;
+		consumer = (consumer + 1) & (WFO_PE_RX_ENTRIES - 1);
 		dma_mb();
 		pe_tx_mb_write(pe, 296, consumer);
 	}
@@ -1876,8 +1876,10 @@ static void wfo_pe_work(struct work_struct *work)
 	if (!READ_ONCE(pe->running) || !READ_ONCE(pe->rx_owned))
 		return;
 	wfo_drain(pe);
-	more = pe_rx_mb_read(pe, 376) != pe_rx_mb_read(pe, 380);
-	more |= pe_tx_mb_read(pe, 292) != pe_tx_mb_read(pe, 296);
+	more = (pe_rx_mb_read(pe, 376) & (WFO_PE_RX_ENTRIES - 1)) !=
+	       (pe_rx_mb_read(pe, 380) & (WFO_PE_RX_ENTRIES - 1));
+	more |= (pe_tx_mb_read(pe, 292) & (WFO_PE_RX_ENTRIES - 1)) !=
+		(pe_tx_mb_read(pe, 296) & (WFO_PE_RX_ENTRIES - 1));
 	if (more && READ_ONCE(pe->running))
 		mod_delayed_work_on(wfo_work_cpu(), system_wq, &pe->work, 0);
 }
