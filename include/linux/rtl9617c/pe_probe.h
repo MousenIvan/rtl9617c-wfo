@@ -38,11 +38,16 @@ struct pe_probe {
 	void *memory;
 	dma_addr_t dma;
 	u32 reset_saved, ram_saved, staging[8], entries[6][7], reset_mask;
+	/* Optional physical address of the radio PCIe BAR2 (1 MiB aligned).
+	 * When non-zero it overrides the ATU output for window 2 (slot 0) or
+	 * window 3 (slot 1); see pe_probe_set_bar(). */
+	u32 bar2_phys;
 	bool configured, staging_saved, attached, fault_reported, stats_file;
 	unsigned int slot, core;
 };
 
 int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core);
+int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys);
 int pe_probe_start(struct pe_probe *pe);
 int pe_probe_stop(struct pe_probe *pe);
 void pe_probe_free(struct pe_probe *pe);

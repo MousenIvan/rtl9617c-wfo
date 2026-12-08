@@ -319,6 +319,28 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	return 0;
 }
 
+int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys)
+{
+	struct pe_probe *pe_engine;
+
+	if (!pe || pe->core >= 2 || !pe->device)
+		return -EINVAL;
+	/* Radio BAR2 is 1 MiB aligned; ATU window output uses its high 16 bits. */
+	if (!bar2_phys || !IS_ALIGNED(bar2_phys, SZ_1M))
+		return -EINVAL;
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[pe->core];
+	if (pe_engine) {
+		pe_engine->slot = pe->slot;
+		pe_engine->bar2_phys = bar2_phys;
+	}
+	mutex_unlock(&pe_engine_lock);
+	pe->bar2_phys = bar2_phys;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pe_probe_set_bar);
+
 static int pe_probe_core_start(struct pe_probe *pe)
 {
 	/*
@@ -355,9 +377,16 @@ static int pe_probe_core_start(struct pe_probe *pe)
 	}
 
 	for (index = 0; index < 6; index++) {
+		u32 out = output[index];
+
+		/* Radio BAR2 window output: slot 0 uses ATU[2], slot 1 ATU[3].
+		 * The board-specific BAR2 (e.g. 0xc0400000 on RTL9607DM PCIe1)
+		 * overrides the RTL9617C default when supplied by the caller. */
+		if (pe->bar2_phys && index == (pe->slot ? 3U : 2U))
+			out = pe->bar2_phys >> 16;
 		writel(input[index], pe->atu + 4);
 		writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
-		writel(index && index != 5 ? output[index] : pe->dma >> 16,
+		writel(index && index != 5 ? out : pe->dma >> 16,
 		       pe->atu + 12);
 		for (i = 3; i < 7; i++)
 			writel(pe->entries[0][i], pe->atu + 4 + i * 4);
