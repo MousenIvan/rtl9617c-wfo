@@ -45,7 +45,9 @@ struct pe_probe {
 int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core);
 int pe_probe_start(struct pe_probe *pe);
 int pe_probe_stop(struct pe_probe *pe);
+bool pe_probe_quiesce_for_free(struct pe_probe *pe);
 void pe_probe_free(struct pe_probe *pe);
+void pe_probe_halt_all(void);
 void *pe_probe_engine_memory(struct pe_probe *pe);
 void pe_probe_fault_notify(u32 address);
 void pe_probe_report_faults(void);
