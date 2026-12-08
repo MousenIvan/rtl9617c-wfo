@@ -350,11 +350,56 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	return 0;
 }
 
+/*
+ * Program the Taroko CP3 ATU windows. Windows 2 and 3 are the radio BAR2
+ * apertures for slot 0 and slot 1. Because each PE engine is shared by both
+ * radios, both BAR2 values must be present at the same time; using only the
+ * most recently registered slot leaves the other radio pointed at the
+ * RTL9617C default and makes its first PE BAR read hang.
+ */
+static int pe_probe_program_atu(struct pe_probe *pe)
+{
+	/*
+	 * Stock DSP CP3 windows use 28-bit addresses:
+	 *  0: 0x1fc00000 -> pe->dma         (reset vector, 64 KiB)
+	 *  1: 0x10000000 -> 0xf4300000      (NI/QM/PER MMIO, 1 MiB)
+	 *  2: 0x11000000 -> radio slot 0 BAR2 (1 MiB)
+	 *  3: 0x12000000 -> radio slot 1 BAR2 (1 MiB)
+	 *  4: 0x13000000 -> 0xf7000000      (DMA LSO MMIO, 1 MiB)
+	 *  5: 0x0fc00000 -> pe->dma         (IMEM fill alias, 64 KiB)
+	 */
+	static const u32 input[]  = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0 };
+	static const u32 output[] = { 0,      0xf430, 0xa040, 0xb040, 0xf700, 0 };
+	unsigned int index, i;
+	int ret;
+
+	for (index = 0; index < 6; index++) {
+		u32 out = output[index];
+
+		if (index == 2 && pe->bar2_phys[0])
+			out = pe->bar2_phys[0] >> 16;
+		else if (index == 3 && pe->bar2_phys[1])
+			out = pe->bar2_phys[1] >> 16;
+		writel(input[index], pe->atu + 4);
+		writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
+		writel(index && index != 5 ? out : pe->dma >> 16,
+		       pe->atu + 12);
+		for (i = 3; i < 7; i++)
+			writel(pe->entries[0][i], pe->atu + 4 + i * 4);
+		ret = pe_probe_access(pe, (pe->staging[0] & 255) | 63 |
+				      (index << 24) | BIT(31));
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys)
 {
 	struct pe_probe *pe_engine;
+	int ret = 0;
 
-	if (!pe || pe->core >= 2 || !pe->device)
+	if (!pe || pe->core >= 2 || pe->slot >= 2 || !pe->device)
 		return -EINVAL;
 	/* Radio BAR2 is 1 MiB aligned; ATU window output uses its high 16 bits. */
 	if (!bar2_phys || !IS_ALIGNED(bar2_phys, SZ_1M))
@@ -363,31 +408,21 @@ int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys)
 	mutex_lock(&pe_engine_lock);
 	pe_engine = pe_engines[pe->core];
 	if (pe_engine) {
-		pe_engine->slot = pe->slot;
-		pe_engine->bar2_phys = bar2_phys;
+		pe_engine->bar2_phys[pe->slot] = bar2_phys;
+		/* A radio may register after the shared engine was booted. */
+		if (pe_engine->configured)
+			ret = pe_probe_program_atu(pe_engine);
 	}
 	mutex_unlock(&pe_engine_lock);
-	pe->bar2_phys = bar2_phys;
-	return 0;
+	pe->bar2_phys[pe->slot] = bar2_phys;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(pe_probe_set_bar);
 
 static int pe_probe_core_start(struct pe_probe *pe)
 {
-	/*
-	 * Stock DSP CP3 windows use 28-bit addresses:
-	 *  0: 0x1fc00000 -> pe->dma       (reset vector, 64 KiB)
-	 *  1: 0x10000000 -> 0xf4300000    (NI/QM/PER MMIO, 1 MiB)
-	 *  2: 0x11000000 -> 0xa0400000    (PCIe0 BAR2 5G radio, 1 MiB)
-	 *  3: 0x12000000 -> 0xb0400000    (PCIe1 BAR2 2.4G radio, 1 MiB)
-	 *  4: 0x13000000 -> 0xf7000000    (DMA LSO MMIO, 1 MiB)
-	 *  5: 0x0fc00000 -> pe->dma       (IMEM fill alias, 64 KiB)
-	 */
-	static const u32 input[]  = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0 };
-	static const u32 output[] = { 0,      0xf430, 0xa040, 0xb040, 0xf700, 0 };
 	void __iomem *bist;
 	u32 bist_control;
-	unsigned int index, i;
 	int ret;
 
 	pe->configured = true;
@@ -408,25 +443,9 @@ static int pe_probe_core_start(struct pe_probe *pe)
 		iounmap(bist);
 	}
 
-	for (index = 0; index < 6; index++) {
-		u32 out = output[index];
-
-		/* Radio BAR2 window output: slot 0 uses ATU[2], slot 1 ATU[3].
-		 * The board-specific BAR2 (e.g. 0xc0400000 on RTL9607DM PCIe1)
-		 * overrides the RTL9617C default when supplied by the caller. */
-		if (pe->bar2_phys && index == (pe->slot ? 3U : 2U))
-			out = pe->bar2_phys >> 16;
-		writel(input[index], pe->atu + 4);
-		writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
-		writel(index && index != 5 ? out : pe->dma >> 16,
-		       pe->atu + 12);
-		for (i = 3; i < 7; i++)
-			writel(pe->entries[0][i], pe->atu + 4 + i * 4);
-		ret = pe_probe_access(pe, (pe->staging[0] & 255) | 63 |
-				      (index << 24) | BIT(31));
-		if (ret)
-			return ret;
-	}
+	ret = pe_probe_program_atu(pe);
+	if (ret)
+		return ret;
 
 	writel(readl(pe->ram) & ~BIT(5), pe->ram);
 	pe_probe_reset(pe, BIT(20 + pe->core));
