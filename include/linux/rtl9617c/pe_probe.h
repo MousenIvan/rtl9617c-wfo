@@ -38,11 +38,16 @@ struct pe_probe {
 	void *memory;
 	dma_addr_t dma;
 	u32 reset_saved, ram_saved, staging[8], entries[6][7], reset_mask;
+	/* Optional physical PCIe BAR2 addresses, indexed by radio slot.
+	 * PE0 and PE1 are shared by both radios, so an engine must keep both
+	 * mappings instead of only the most recently registered slot. */
+	u32 bar2_phys[2];
 	bool configured, staging_saved, attached, fault_reported, stats_file;
 	unsigned int slot, core;
 };
 
 int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core);
+int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys);
 int pe_probe_start(struct pe_probe *pe);
 int pe_probe_stop(struct pe_probe *pe);
 bool pe_probe_quiesce_for_free(struct pe_probe *pe);
