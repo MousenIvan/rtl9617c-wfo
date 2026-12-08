@@ -3991,11 +3991,13 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	/* Only release NI uplink coherent DMA once PE0/PE1 are confirmed stopped. */
 	if (rx_dma_safe && tx_dma_safe) {
 		wfo_ni_release(pe);
-	} else if (pe->ni_active) {
+	} else if (pe->ni_active || pe->uplink_armed) {
 		dev_err(pe->host_dma_dev,
 			"wfo radio%u PE still active (rx=%d tx=%d); retaining NI uplink DMA to avoid live DMA UAF\n",
 			pe->slot, rx_stop_err, tx_stop_err);
 		pe->ni_active = false;
+		pe->uplink_armed = false;
+		pe->uplink_default_wifi_id = 0;
 	}
 
 	if (tx_dma_safe) {
@@ -4077,20 +4079,26 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	pe->traffic_busy = false;
 
 	if (restore_host) {
-		pe->host_ops->restore_irq(pe->host_ctx);
-		wfo_dma_resume(pe);
-		for_each_set_bit(macid, preload_save, RTL9617C_WFO_MAX_MACIDS) {
-			bool had_swd = test_bit(macid, swd_save);
+		if (rx_dma_safe && tx_dma_safe) {
+			pe->host_ops->restore_irq(pe->host_ctx);
+			wfo_dma_resume(pe);
+			for_each_set_bit(macid, preload_save, RTL9617C_WFO_MAX_MACIDS) {
+				bool had_swd = test_bit(macid, swd_save);
 
-			pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
-							0, had_swd ? 0xf0000000U : 0,
-							0, had_swd ? 0x1ffU : 0,
-							0, BIT(15) | (had_swd ? BIT(7) : 0),
-							0, 0,
-							0, had_swd ? BIT(14) : 0);
+				pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
+								0, had_swd ? 0xf0000000U : 0,
+								0, had_swd ? 0x1ffU : 0,
+								0, BIT(15) | (had_swd ? BIT(7) : 0),
+								0, 0,
+								0, had_swd ? BIT(14) : 0);
+			}
+			if (pe->edca_be_valid)
+				wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
+		} else {
+			dev_err(pe->host_dma_dev,
+				"wfo radio%u PE still active (rx=%d tx=%d); skipping host PCIe DMA resume to avoid concurrent ring corruption\n",
+				pe->slot, rx_stop_err, tx_stop_err);
 		}
-		if (pe->edca_be_valid)
-			wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
 	}
 	pe->host_ops->wake_queues(pe->host_ctx);
 	mutex_unlock(&pe->state_lock);
@@ -4218,6 +4226,12 @@ static int wfo_attach(void *wfo_ctx)
 
 	if (!pe || READ_ONCE(pe->attached))
 		return 0;
+	if (READ_ONCE(pe->rx.attached) || READ_ONCE(pe->tx.attached)) {
+		dev_err(pe->host_dma_dev,
+			"wfo radio%u PE slot still attached after prior teardown failure; refusing re-attach\n",
+			pe->slot);
+		return -EBUSY;
+	}
 
 	ret = wfo_tx_dma_alloc(pe);
 	if (ret)

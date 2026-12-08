@@ -160,6 +160,7 @@ out:
 static struct pe_probe *pe_engines[2];
 static unsigned int pe_engine_users[2];
 static bool pe_slot_used[2][2];
+static bool pe_engine_hw_dirty[2];
 /*
  * Lock ordering (strictly acyclic):
  *   pe_lifecycle_lock -> kernfs (sysfs create/remove) -> pe_engine_lock -> pe_fault_lock
@@ -244,7 +245,7 @@ static void pe_probe_core_free(struct pe_probe *pe)
 	unsigned int index, i;
 
 	pe_probe_core_stop(pe);
-	if (pe->configured) {
+	if (pe->configured || (pe->core < 2 && pe_engine_hw_dirty[pe->core])) {
 		for (index = 0; index < 6; index++) {
 			for (i = 0; i < 7; i++)
 				writel(pe->entries[index][i],
@@ -256,7 +257,12 @@ static void pe_probe_core_free(struct pe_probe *pe)
 		/* Keep the PE core held in reset after teardown; never un-reset
 		 * it before freeing its ATU/coherent DDR backing memory.
 		 */
-		pe_probe_core_stop(pe);
+		pe_probe_reset(pe, pe->reset_mask);
+		writel(readl(pe->ram) | BIT(5), pe->ram);
+		udelay(1000);
+		pe->configured = false;
+		if (pe->core < 2)
+			pe_engine_hw_dirty[pe->core] = false;
 	}
 	if (pe->staging_saved) {
 		for (i = 1; i < 8; i++)
@@ -308,11 +314,12 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	pe->ram_saved = readl(pe->ram);
 	for (i = 0; i < 8; i++)
 		pe->staging[i] = readl(pe->atu + i * 4);
-	pe->staging_saved = true;
 
 	/* Fail gracefully if wired rtl9617c-pe.ko or bootloader already owns PE. */
 	if (!(pe->reset_saved & BIT(20 + pe->core)) || (pe->staging[0] & 14))
 		return -EBUSY;
+
+	pe->staging_saved = true;
 
 	for (index = 0; index < 6; index++) {
 		ret = pe_probe_access(pe, (pe->staging[0] & 255) |
@@ -369,6 +376,8 @@ static int pe_probe_core_start(struct pe_probe *pe)
 	int ret;
 
 	pe->configured = true;
+	if (pe->core < 2)
+		pe_engine_hw_dirty[pe->core] = true;
 	pe_probe_ungate_clk(pe);
 	pe_probe_core_stop(pe);
 	pe_probe_ensure_fpll_clk(pe);
@@ -570,6 +579,8 @@ int pe_probe_start(struct pe_probe *pe)
 		}
 
 		mutex_lock(&pe_engine_lock);
+		pe_engine->fault_reported = false;
+		memset(pe_engine->memory, 0, PE_PROBE_BYTES);
 		program = (const u32 *)fw->data;
 		memcpy(pe_engine->memory, fw->data, fw->size);
 		put_unaligned_le32(pe_fault_notify_address,
@@ -768,9 +779,15 @@ void pe_probe_free(struct pe_probe *pe)
 		spin_unlock_irqrestore(&pe_fault_lock, flags);
 		detached_engine = pe_engine;
 	}
-	/* Only release slot reservation if PE cleanly detached or core is halting. */
-	if (pe->core < 2 && pe->slot < 2 && (!ret || detached_engine))
-		pe_slot_used[pe->core][pe->slot] = false;
+	/* Only release slot reservations if PE cleanly detached or core is halting. */
+	if (pe->core < 2) {
+		if (detached_engine) {
+			pe_slot_used[pe->core][0] = false;
+			pe_slot_used[pe->core][1] = false;
+		} else if (pe->slot < 2 && !ret) {
+			pe_slot_used[pe->core][pe->slot] = false;
+		}
+	}
 	mutex_unlock(&pe_engine_lock);
 
 	/* Hold PE core in reset before releasing coherent DMA buffers */
