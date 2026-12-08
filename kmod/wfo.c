@@ -1335,9 +1335,15 @@ static int wfo_rx_context_start(struct wfo_pe *pe)
 
 static void wfo_rx_idle_put(struct wfo_pe *pe, u32 id)
 {
-	struct wfo_pe_rx_payload *payload = &pe->payloads[id];
-	u32 count = pe_rx_mb_read(pe, RTL_AX_RX_IDLE_COUNT * 4);
+	struct wfo_pe_rx_payload *payload;
+	u32 count;
 
+	if (id >= WFO_PE_RX_BUFFERS)
+		return;
+	count = pe_rx_mb_read(pe, RTL_AX_RX_IDLE_COUNT * 4);
+	if (count >= WFO_PE_RX_BUFFERS)
+		return;
+	payload = &pe->payloads[id];
 	WRITE_ONCE(*(__le32 *)payload->data, 0);
 	dma_sync_single_for_device(pe->dma_device, payload->dma,
 				   WFO_PE_RX_BUFFER_BYTES, DMA_BIDIRECTIONAL);
@@ -1357,7 +1363,8 @@ static void wfo_rx_tail_recycle(struct wfo_pe *pe)
 
 		if (!id || (s32)((read - get_unaligned_le32(held + 4) - 2) << 1) < 0)
 			continue;
-		wfo_rx_idle_put(pe, id - 1);
+		if (id - 1 < WFO_PE_RX_BUFFERS)
+			wfo_rx_idle_put(pe, id - 1);
 		put_unaligned_le32(0, held);
 	}
 }
@@ -1367,11 +1374,14 @@ static void wfo_rx_work_recycle(struct wfo_pe *pe)
 {
 	u8 *mailbox = pe_rx_mb(pe);
 	u8 *memory = pe->rx.memory;
-	u32 read = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_READ * 4);
-	u32 process = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_PROCESS * 4);
+	u32 read = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_READ * 4) &
+		   (WFO_PE_RX_ENTRIES - 1);
+	u32 process = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_PROCESS * 4) &
+		      (WFO_PE_RX_ENTRIES - 1);
+	unsigned int budget = WFO_PE_RX_ENTRIES;
 
 	wfo_rx_tail_recycle(pe);
-	while (read != process) {
+	while (budget-- && read != process) {
 		u32 owner = get_unaligned_le32(memory + RTL_AX_RX_WORK_STATUS + read * 4);
 		u32 id = get_unaligned_le32(memory + RTL_AX_RX_WORK_IDS + read * 4) &
 			 ~RTL_AX_RX_WORK_OLD;
@@ -1381,14 +1391,16 @@ static void wfo_rx_work_recycle(struct wfo_pe *pe)
 			   (owner & 0x7fffffff) - 2) << 1) < 0) {
 			unsigned int i = get_unaligned_le32(memory + RTL_AX_RX_NI_TAIL) ? 1 : 0;
 
-			put_unaligned_le32(id + 1, memory + RTL_AX_RX_NI_TAIL + i * 8);
-			put_unaligned_le32(owner & 0x7fffffff,
-					   memory + RTL_AX_RX_NI_TAIL + i * 8 + 4);
+			if (id < WFO_PE_RX_BUFFERS) {
+				put_unaligned_le32(id + 1, memory + RTL_AX_RX_NI_TAIL + i * 8);
+				put_unaligned_le32(owner & 0x7fffffff,
+						   memory + RTL_AX_RX_NI_TAIL + i * 8 + 4);
+			}
 		} else if (id < WFO_PE_RX_BUFFERS) {
 			wfo_rx_idle_put(pe, id);
 		}
 		put_unaligned_le32(0, memory + RTL_AX_RX_WORK_STATUS + read * 4);
-		read = (read + 1) & 255;
+		read = (read + 1) & (WFO_PE_RX_ENTRIES - 1);
 	}
 	put_unaligned_le32(read, mailbox + RTL_AX_RX_WORK_READ * 4);
 }
