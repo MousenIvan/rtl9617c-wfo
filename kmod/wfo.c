@@ -4166,8 +4166,20 @@ static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
 		u64 bar2 = pci_resource_start(pdev, 2);
 
 		if (bar2 && bar2 <= U32_MAX && IS_ALIGNED(bar2, SZ_1M)) {
-			pe_probe_set_bar(&pe->tx, (u32)bar2);
-			pe_probe_set_bar(&pe->rx, (u32)bar2);
+			ret = pe_probe_set_bar(&pe->tx, (u32)bar2);
+			if (ret) {
+				dev_err(pe->host_dma_dev,
+					"radio%u failed to program PE1 TX BAR2 window: %d\n",
+					pe->slot, ret);
+				goto err;
+			}
+			ret = pe_probe_set_bar(&pe->rx, (u32)bar2);
+			if (ret) {
+				dev_err(pe->host_dma_dev,
+					"radio%u failed to program PE0 RX BAR2 window: %d\n",
+					pe->slot, ret);
+				goto err;
+			}
 			dev_info(pe->host_dma_dev,
 				 "radio%u PE ATU BAR2 programmed from PCI: 0x%08llx\n",
 				 pe->slot, bar2);

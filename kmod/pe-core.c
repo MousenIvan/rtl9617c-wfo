@@ -350,44 +350,52 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	return 0;
 }
 
-/*
- * Program the Taroko CP3 ATU windows. Windows 2 and 3 are the radio BAR2
- * apertures for slot 0 and slot 1. Because each PE engine is shared by both
- * radios, both BAR2 values must be present at the same time; using only the
- * most recently registered slot leaves the other radio pointed at the
- * RTL9617C default and makes its first PE BAR read hang.
- */
-static int pe_probe_program_atu(struct pe_probe *pe)
+/* Program one Taroko CP3 ATU window using the same register sequence as the
+ * stock DSP. Windows 2 and 3 are the radio BAR2 apertures for slot 0 and
+ * slot 1. Keeping the write sequence in one helper makes it safe to refresh
+ * a single live window without disturbing the other windows. */
+static int pe_probe_write_atu_window(struct pe_probe *pe, unsigned int index)
 {
 	/*
 	 * Stock DSP CP3 windows use 28-bit addresses:
-	 *  0: 0x1fc00000 -> pe->dma         (reset vector, 64 KiB)
-	 *  1: 0x10000000 -> 0xf4300000      (NI/QM/PER MMIO, 1 MiB)
+	 *  0: 0x1fc00000 -> pe->dma          (reset vector, 64 KiB)
+	 *  1: 0x10000000 -> 0xf4300000       (NI/QM/PER MMIO, 1 MiB)
 	 *  2: 0x11000000 -> radio slot 0 BAR2 (1 MiB)
 	 *  3: 0x12000000 -> radio slot 1 BAR2 (1 MiB)
-	 *  4: 0x13000000 -> 0xf7000000      (DMA LSO MMIO, 1 MiB)
-	 *  5: 0x0fc00000 -> pe->dma         (IMEM fill alias, 64 KiB)
+	 *  4: 0x13000000 -> 0xf7000000       (DMA LSO MMIO, 1 MiB)
+	 *  5: 0x0fc00000 -> pe->dma          (IMEM fill alias, 64 KiB)
 	 */
 	static const u32 input[]  = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0 };
 	static const u32 output[] = { 0,      0xf430, 0xa040, 0xb040, 0xf700, 0 };
-	unsigned int index, i;
+	u32 out;
+	unsigned int i;
+
+	if (index >= ARRAY_SIZE(input))
+		return -EINVAL;
+
+	out = output[index];
+	if (index == 2 && pe->bar2_phys[0])
+		out = pe->bar2_phys[0] >> 16;
+	else if (index == 3 && pe->bar2_phys[1])
+		out = pe->bar2_phys[1] >> 16;
+	writel(input[index], pe->atu + 4);
+	writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
+	writel(index && index != 5 ? out : pe->dma >> 16,
+	       pe->atu + 12);
+	for (i = 3; i < 7; i++)
+		writel(pe->entries[0][i], pe->atu + 4 + i * 4);
+	return pe_probe_access(pe, (pe->staging[0] & 255) | 63 |
+			       (index << 24) | BIT(31));
+}
+
+/* Program the complete fixed ATU map once, when a PE core is booted. */
+static int pe_probe_program_atu(struct pe_probe *pe)
+{
+	unsigned int index;
 	int ret;
 
 	for (index = 0; index < 6; index++) {
-		u32 out = output[index];
-
-		if (index == 2 && pe->bar2_phys[0])
-			out = pe->bar2_phys[0] >> 16;
-		else if (index == 3 && pe->bar2_phys[1])
-			out = pe->bar2_phys[1] >> 16;
-		writel(input[index], pe->atu + 4);
-		writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
-		writel(index && index != 5 ? out : pe->dma >> 16,
-		       pe->atu + 12);
-		for (i = 3; i < 7; i++)
-			writel(pe->entries[0][i], pe->atu + 4 + i * 4);
-		ret = pe_probe_access(pe, (pe->staging[0] & 255) | 63 |
-				      (index << 24) | BIT(31));
+		ret = pe_probe_write_atu_window(pe, index);
 		if (ret)
 			return ret;
 	}
@@ -409,9 +417,11 @@ int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys)
 	pe_engine = pe_engines[pe->core];
 	if (pe_engine) {
 		pe_engine->bar2_phys[pe->slot] = bar2_phys;
-		/* A radio may register after the shared engine was booted. */
+		/* A radio may register after the shared engine was booted.
+		 * Only that radio's BAR2 window changed; rewrite just window2
+		 * (slot 0) or window3 (slot 1) so live windows stay untouched. */
 		if (pe_engine->configured)
-			ret = pe_probe_program_atu(pe_engine);
+			ret = pe_probe_write_atu_window(pe_engine, 2U + pe->slot);
 	}
 	mutex_unlock(&pe_engine_lock);
 	pe->bar2_phys[pe->slot] = bar2_phys;
