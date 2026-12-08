@@ -364,7 +364,7 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
  * most recently registered slot leaves the other radio pointed at the
  * RTL9617C default and makes its first PE BAR read hang.
  */
-static int pe_probe_program_atu(struct pe_probe *pe)
+static int pe_probe_program_atu_window(struct pe_probe *pe, unsigned int index)
 {
 	/*
 	 * Stock DSP CP3 windows use 28-bit addresses:
@@ -377,24 +377,35 @@ static int pe_probe_program_atu(struct pe_probe *pe)
 	 */
 	static const u32 input[]  = { 0x1fc0, 0x1000, 0x1100, 0x1200, 0x1300, 0x0fc0 };
 	static const u32 output[] = { 0,      0xf430, 0xa040, 0xb040, 0xf700, 0 };
-	unsigned int index, i;
+	unsigned int i;
+	u32 out;
+
+	if (index >= 6)
+		return -EINVAL;
+
+	out = output[index];
+	if (index == 2 && pe->bar2_phys[0])
+		out = pe->bar2_phys[0] >> 16;
+	else if (index == 3 && pe->bar2_phys[1])
+		out = pe->bar2_phys[1] >> 16;
+
+	writel(input[index], pe->atu + 4);
+	writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
+	writel(index && index != 5 ? out : pe->dma >> 16,
+	       pe->atu + 12);
+	for (i = 3; i < 7; i++)
+		writel(pe->entries[0][i], pe->atu + 4 + i * 4);
+	return pe_probe_access(pe, (pe->staging[0] & 255) | 63 |
+			       (index << 24) | BIT(31));
+}
+
+static int pe_probe_program_atu(struct pe_probe *pe)
+{
+	unsigned int index;
 	int ret;
 
 	for (index = 0; index < 6; index++) {
-		u32 out = output[index];
-
-		if (index == 2 && pe->bar2_phys[0])
-			out = pe->bar2_phys[0] >> 16;
-		else if (index == 3 && pe->bar2_phys[1])
-			out = pe->bar2_phys[1] >> 16;
-		writel(input[index], pe->atu + 4);
-		writel(index && index != 5 ? 0xfff0 : 0xffff, pe->atu + 8);
-		writel(index && index != 5 ? out : pe->dma >> 16,
-		       pe->atu + 12);
-		for (i = 3; i < 7; i++)
-			writel(pe->entries[0][i], pe->atu + 4 + i * 4);
-		ret = pe_probe_access(pe, (pe->staging[0] & 255) | 63 |
-				      (index << 24) | BIT(31));
+		ret = pe_probe_program_atu_window(pe, index);
 		if (ret)
 			return ret;
 	}
@@ -413,15 +424,20 @@ int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys)
 		return -EINVAL;
 
 	mutex_lock(&pe_engine_lock);
+	pe->bar2_phys[pe->slot] = bar2_phys;
 	pe_engine = pe_engines[pe->core];
 	if (pe_engine) {
 		pe_engine->bar2_phys[pe->slot] = bar2_phys;
-		/* A radio may register after the shared engine was booted. */
+		/*
+		 * A radio may register after the shared engine was already booted
+		 * for the other slot. Update only this slot's window (2 + slot)
+		 * so we never disturb live ATU windows 0, 1, 4, 5 or the peer
+		 * radio's active window while the PE is executing.
+		 */
 		if (pe_engine->configured)
-			ret = pe_probe_program_atu(pe_engine);
+			ret = pe_probe_program_atu_window(pe_engine, 2 + pe->slot);
 	}
 	mutex_unlock(&pe_engine_lock);
-	pe->bar2_phys[pe->slot] = bar2_phys;
 	return ret;
 }
 EXPORT_SYMBOL_GPL(pe_probe_set_bar);
