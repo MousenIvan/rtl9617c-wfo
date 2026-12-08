@@ -65,8 +65,11 @@ static void pe_probe_reset(struct pe_probe *pe, u32 bits)
 static void pe_probe_ungate_clk(struct pe_probe *pe)
 {
 	if (pe->glb) {
+		u32 val = 0;
+
 		regmap_update_bits(pe->glb, TAURUS_GLB_CFG_OFF,
 				   TAURUS_GLB_CFG_PD_OFFLOAD(pe->core), 0);
+		regmap_read(pe->glb, TAURUS_GLB_CFG_OFF, &val);
 		return;
 	}
 	{
@@ -528,6 +531,8 @@ unlock_lifecycle:
 	return ret;
 }
 
+static int pe_probe_stop_locked(struct pe_probe *pe);
+
 int pe_probe_start(struct pe_probe *pe)
 {
 	struct pe_probe *pe_engine;
@@ -631,6 +636,11 @@ int pe_probe_start(struct pe_probe *pe)
 		pe_probe_report_faults();
 		pr_err("rtl9617c-pe-radio: PE%u slot %u attach timeout (status=%08x)\n",
 		       pe->core, pe->slot, status);
+		/*
+		 * Symmetrically detach the slot on attach timeout; if stop also
+		 * fails, pe->attached stays true so teardown retains DMA buffers.
+		 */
+		pe_probe_stop_locked(pe);
 	}
 unlock:
 	mutex_unlock(&pe_lifecycle_lock);
@@ -695,17 +705,23 @@ bool pe_probe_quiesce_for_free(struct pe_probe *pe)
 
 	mutex_lock(&pe_lifecycle_lock);
 	ret = pe_probe_stop_locked(pe);
-	if (ret)
-		pe->attached = false;
 
 	mutex_lock(&pe_engine_lock);
 	pe_engine = pe_engines[pe->core];
 	last_user = (!pe_engine || pe_engine_users[pe->core] <= 1);
-	if (pe_engine && last_user)
+	if (pe_engine && last_user) {
 		pe_probe_core_stop(pe_engine);
+		pe_engine->configured = false;
+		pe->attached = false;
+	}
 	mutex_unlock(&pe_engine_lock);
 	mutex_unlock(&pe_lifecycle_lock);
 
+	/*
+	 * Note: when ret != 0 && !last_user, pe->attached intentionally stays
+	 * true so pe_probe_free() retries stop and retains pe->memory + slot
+	 * reservation if the PE core is still running for another radio.
+	 */
 	return (!ret || last_user);
 }
 
@@ -744,8 +760,6 @@ void pe_probe_free(struct pe_probe *pe)
 
 	ctx_bytes = pe->core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
 	mutex_lock(&pe_engine_lock);
-	if (pe->core < 2 && pe->slot < 2)
-		pe_slot_used[pe->core][pe->slot] = false;
 	pe_engine = pe_engines[pe->core];
 	if (pe_engine && pe_engine_users[pe->core] > 0 &&
 	    !--pe_engine_users[pe->core]) {
@@ -754,6 +768,9 @@ void pe_probe_free(struct pe_probe *pe)
 		spin_unlock_irqrestore(&pe_fault_lock, flags);
 		detached_engine = pe_engine;
 	}
+	/* Only release slot reservation if PE cleanly detached or core is halting. */
+	if (pe->core < 2 && pe->slot < 2 && (!ret || detached_engine))
+		pe_slot_used[pe->core][pe->slot] = false;
 	mutex_unlock(&pe_engine_lock);
 
 	/* Hold PE core in reset before releasing coherent DMA buffers */

@@ -3952,11 +3952,16 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 
 	/* Stop both PE0 (RX) and PE1 (TX) and detach shared IRQs before
 	 * cancelling deferred work or releasing any SKBs / DMA buffers.
+	 * Also stop slots left attached by a timed-out pe_probe_start().
 	 */
 	rx_stop_err = wfo_rx_context_stop(pe);
+	if (!rx_stop_err && READ_ONCE(pe->rx.attached))
+		rx_stop_err = pe_probe_stop(&pe->rx);
 	if (READ_ONCE(pe->tx_active)) {
 		WRITE_ONCE(pe->tx_active, false);
 		wfo_sync_host_state(pe);
+		tx_stop_err = pe_probe_stop(&pe->tx);
+	} else if (READ_ONCE(pe->tx.attached)) {
 		tx_stop_err = pe_probe_stop(&pe->tx);
 	}
 	wfo_event_release(pe);
@@ -3970,18 +3975,27 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 				wfo_route_peer(pe, macid, false);
 	}
 	wfo_vifs_release(pe);
-	/* Drains and stops NI VP DMA / L3QM before RX/TX buffers are freed. */
-	wfo_ni_release(pe);
 
 	rx_dma_safe = (rx_stop_err == 0);
 	tx_dma_safe = (tx_stop_err == 0);
 	if (freeing_radio) {
 		/* Halt PE core immediately if we are the last user while
-		 * pe->dma_device is still alive, before freeing secondary DMA. */
+		 * pe->dma_device is still alive, before releasing NI or
+		 * secondary DMA buffers. */
 		if (pe_probe_quiesce_for_free(&pe->rx))
 			rx_dma_safe = true;
 		if (pe_probe_quiesce_for_free(&pe->tx))
 			tx_dma_safe = true;
+	}
+
+	/* Only release NI uplink coherent DMA once PE0/PE1 are confirmed stopped. */
+	if (rx_dma_safe && tx_dma_safe) {
+		wfo_ni_release(pe);
+	} else if (pe->ni_active) {
+		dev_err(pe->host_dma_dev,
+			"wfo radio%u PE still active (rx=%d tx=%d); retaining NI uplink DMA to avoid live DMA UAF\n",
+			pe->slot, rx_stop_err, tx_stop_err);
+		pe->ni_active = false;
 	}
 
 	if (tx_dma_safe) {
