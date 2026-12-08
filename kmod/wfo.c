@@ -21,6 +21,7 @@
 #include <linux/netdevice.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/scatterlist.h>
@@ -4153,6 +4154,29 @@ static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
 	ret = pe_probe_alloc(&pe->rx, pe->slot, 0);
 	if (ret)
 		goto err;
+
+	/* Program the PE ATU radio-BAR2 window from the actual PCI BAR.
+	 * RTL9617C assumed slot0=0xa0400000 / slot1=0xb0400000, but boards
+	 * with a second PCIe controller (e.g. RTL9607DM/TYFCA1) place the
+	 * 2.4 GHz radio at 0xc0400000.  Using the hard-coded value makes the
+	 * PE hang on its first BAR read.  BAR2 is 1 MiB aligned and mapped
+	 * into ATU window 2 (slot 0) or 3 (slot 1). */
+	if (info->dev && dev_is_pci(info->dev)) {
+		struct pci_dev *pdev = to_pci_dev(info->dev);
+		u64 bar2 = pci_resource_start(pdev, 2);
+
+		if (bar2 && bar2 <= U32_MAX && IS_ALIGNED(bar2, SZ_1M)) {
+			pe_probe_set_bar(&pe->tx, (u32)bar2);
+			pe_probe_set_bar(&pe->rx, (u32)bar2);
+			dev_info(pe->host_dma_dev,
+				 "radio%u PE ATU BAR2 programmed from PCI: 0x%08llx\n",
+				 pe->slot, bar2);
+		} else {
+			dev_warn(pe->host_dma_dev,
+				 "radio%u invalid PCI BAR2 0x%08llx, using default ATU map\n",
+				 pe->slot, bar2);
+		}
+	}
 
 	if (hw_caps) {
 		is_5g = pe->chip == RTL9617C_WFO_CHIP_8852C;
