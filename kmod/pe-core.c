@@ -16,6 +16,8 @@
 
 #define TAURUS_GLB_BIST_OFF		0x004U
 #define TAURUS_GLB_RST_OFF		0x098U
+#define TAURUS_GLB_CFG_OFF		0x0c0U
+#define TAURUS_GLB_CFG_PD_OFFLOAD(c)	BIT(28 + (c))
 #define TAURUS_GLB_PEDIV_OFF		0x210U
 #define TAURUS_GLB_FPLL0_REG_OFF	0x240U
 #define TAURUS_GLB_PEDIV_ADDR		0xf4320210UL
@@ -58,6 +60,24 @@ static void pe_probe_reset(struct pe_probe *pe, u32 bits)
 	}
 	writel((readl(pe->reset) & ~pe->reset_mask) | bits, pe->reset);
 	readl(pe->reset);
+}
+
+static void pe_probe_ungate_clk(struct pe_probe *pe)
+{
+	if (pe->glb) {
+		regmap_update_bits(pe->glb, TAURUS_GLB_CFG_OFF,
+				   TAURUS_GLB_CFG_PD_OFFLOAD(pe->core), 0);
+		return;
+	}
+	{
+		void __iomem *cfg = ioremap(0xf4320000UL + TAURUS_GLB_CFG_OFF, 4);
+
+		if (cfg) {
+			writel(readl(cfg) & ~TAURUS_GLB_CFG_PD_OFFLOAD(pe->core), cfg);
+			readl(cfg);
+			iounmap(cfg);
+		}
+	}
 }
 
 static void pe_probe_core_stop(struct pe_probe *pe)
@@ -136,6 +156,7 @@ out:
 
 static struct pe_probe *pe_engines[2];
 static unsigned int pe_engine_users[2];
+static bool pe_slot_used[2][2];
 /*
  * Lock ordering (strictly acyclic):
  *   pe_lifecycle_lock -> kernfs (sysfs create/remove) -> pe_engine_lock -> pe_fault_lock
@@ -277,6 +298,9 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	if ((!pe->glb && !pe->reset) || !pe->atu || !pe->ram || !pe->debug)
 		return -ENOMEM;
 
+	/* Ungate PE clock before reading SRAM/ATU registers to avoid SError/timeout */
+	pe_probe_ungate_clk(pe);
+
 	pe->reset_saved = pe_probe_read_reset(pe);
 	pe->ram_saved = readl(pe->ram);
 	for (i = 0; i < 8; i++)
@@ -313,8 +337,12 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 					&pe->dma, GFP_KERNEL);
 	if (!pe->memory)
 		return -ENOMEM;
-	if (!IS_ALIGNED(pe->dma, PE_PROBE_BYTES))
+	if (!IS_ALIGNED(pe->dma, PE_PROBE_BYTES) ||
+	    (u64)pe->dma + PE_PROBE_BYTES > 0x20000000ULL) {
+		pr_err("rtl9617c-pe-radio: PE%u engine DMA %pad invalid align or exceeds 512M kseg1\n",
+		       pe->core, &pe->dma);
 		return -EINVAL;
+	}
 	memset(pe->memory, 0, PE_PROBE_BYTES);
 	return 0;
 }
@@ -360,6 +388,7 @@ static int pe_probe_core_start(struct pe_probe *pe)
 	int ret;
 
 	pe->configured = true;
+	pe_probe_ungate_clk(pe);
 	pe_probe_core_stop(pe);
 	pe_probe_ensure_fpll_clk(pe);
 
@@ -461,6 +490,10 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 	ctx_bytes = core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
 
 	mutex_lock(&pe_lifecycle_lock);
+	if (pe_slot_used[core][slot]) {
+		ret = -EBUSY;
+		goto unlock_lifecycle;
+	}
 	pe_engine = pe_engines[core];
 	if (!pe_engine) {
 		pe_engine = kzalloc(sizeof(*pe_engine), GFP_KERNEL);
@@ -495,6 +528,19 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 		ret = -ENOMEM;
 		goto unlock_lifecycle;
 	}
+	if ((u64)pe->dma + ctx_bytes > 0x20000000ULL) {
+		pr_err("rtl9617c-pe-radio: PE%u slot %u DMA %pad exceeds 512M kseg1\n",
+		       core, slot, &pe->dma);
+		dma_free_coherent(&pe->device->dev, ctx_bytes, pe->memory, pe->dma);
+		pe->memory = NULL;
+		if (new_engine) {
+			pe_probe_core_free(pe_engine);
+			kfree(pe_engine);
+		}
+		pe->device = NULL;
+		ret = -EINVAL;
+		goto unlock_lifecycle;
+	}
 	memset(pe->memory, 0, ctx_bytes);
 
 	mutex_lock(&pe_engine_lock);
@@ -502,6 +548,7 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 	pe_engines[core] = pe_engine;
 	spin_unlock_irqrestore(&pe_fault_lock, flags);
 	pe_engine_users[core]++;
+	pe_slot_used[core][slot] = true;
 	mutex_unlock(&pe_engine_lock);
 
 	ret = 0;
@@ -569,9 +616,13 @@ int pe_probe_start(struct pe_probe *pe)
 		dma_wmb();
 
 		ret = pe_probe_core_start(pe_engine);
-		mutex_unlock(&pe_engine_lock);
-		if (ret)
+		if (ret) {
+			pe_probe_core_stop(pe_engine);
+			pe_engine->configured = false;
+			mutex_unlock(&pe_engine_lock);
 			goto unlock;
+		}
+		mutex_unlock(&pe_engine_lock);
 		ret = read_poll_timeout(get_unaligned_le32, status,
 					status == PE_PROBE_MAGIC ||
 					get_unaligned_le32(pe_engine->memory +
@@ -585,6 +636,10 @@ int pe_probe_start(struct pe_probe *pe)
 		if (ret) {
 			pr_err("rtl9617c-pe-radio: PE%u boot timeout (status=%08x)\n",
 			       pe->core, status);
+			mutex_lock(&pe_engine_lock);
+			pe_probe_core_stop(pe_engine);
+			pe_engine->configured = false;
+			mutex_unlock(&pe_engine_lock);
 			goto unlock;
 		}
 		pr_info("rtl9617c-pe-radio: PE%u booted (%s, magic=%08x, dma=%pad)\n",
@@ -658,6 +713,45 @@ int pe_probe_stop(struct pe_probe *pe)
 	return ret;
 }
 
+bool pe_probe_quiesce_for_free(struct pe_probe *pe)
+{
+	struct pe_probe *pe_engine;
+	bool last_user;
+	int ret;
+
+	if (!pe || pe->core >= 2 || !pe->memory)
+		return true;
+
+	mutex_lock(&pe_lifecycle_lock);
+	ret = pe_probe_stop_locked(pe);
+	if (ret)
+		pe->attached = false;
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[pe->core];
+	last_user = (!pe_engine || pe_engine_users[pe->core] <= 1);
+	if (pe_engine && last_user)
+		pe_probe_core_stop(pe_engine);
+	mutex_unlock(&pe_engine_lock);
+	mutex_unlock(&pe_lifecycle_lock);
+
+	return (!ret || last_user);
+}
+
+void pe_probe_halt_all(void)
+{
+	unsigned int core;
+
+	mutex_lock(&pe_lifecycle_lock);
+	mutex_lock(&pe_engine_lock);
+	for (core = 0; core < 2; core++) {
+		if (pe_engines[core])
+			pe_probe_core_stop(pe_engines[core]);
+	}
+	mutex_unlock(&pe_engine_lock);
+	mutex_unlock(&pe_lifecycle_lock);
+}
+
 void pe_probe_free(struct pe_probe *pe)
 {
 	struct pe_probe *pe_engine;
@@ -679,6 +773,8 @@ void pe_probe_free(struct pe_probe *pe)
 
 	ctx_bytes = pe->core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
 	mutex_lock(&pe_engine_lock);
+	if (pe->core < 2 && pe->slot < 2)
+		pe_slot_used[pe->core][pe->slot] = false;
 	pe_engine = pe_engines[pe->core];
 	if (pe_engine && pe_engine_users[pe->core] > 0 &&
 	    !--pe_engine_users[pe->core]) {
@@ -693,7 +789,17 @@ void pe_probe_free(struct pe_probe *pe)
 	if (detached_engine)
 		pe_probe_core_stop(detached_engine);
 
-	dma_free_coherent(&pe->device->dev, ctx_bytes, pe->memory, pe->dma);
+	/*
+	 * If slot stop failed/timed out while another radio still holds the PE
+	 * core running (!detached_engine), do NOT free pe->memory while hardware
+	 * may still DMA to it; leaking the coherent buffer prevents live DMA UAF.
+	 */
+	if (!ret || detached_engine) {
+		dma_free_coherent(&pe->device->dev, ctx_bytes, pe->memory, pe->dma);
+	} else {
+		pr_err("rtl9617c-pe-radio: PE%u slot %u still active after stop failure (%d); retaining %zu-byte coherent DMA buffer to avoid live DMA UAF\n",
+		       pe->core, pe->slot, ret, ctx_bytes);
+	}
 	pe->memory = NULL;
 	pe->device = NULL;
 

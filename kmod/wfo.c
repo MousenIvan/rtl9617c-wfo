@@ -23,6 +23,7 @@
 #include <linux/of_platform.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
@@ -325,6 +326,7 @@ struct wfo_pe {
 	u32 ac_pending[RTL9617C_WFO_MAX_MACIDS][4];
 
 	spinlock_t lock;
+	struct mutex state_lock;
 	wait_queue_head_t wait;
 
 	u8 *pe_forward;
@@ -1336,13 +1338,20 @@ static int wfo_rx_context_start(struct wfo_pe *pe)
 
 static void wfo_rx_idle_put(struct wfo_pe *pe, u32 id)
 {
-	struct wfo_pe_rx_payload *payload = &pe->payloads[id];
-	u32 count = pe_rx_mb_read(pe, RTL_AX_RX_IDLE_COUNT * 4);
+	struct wfo_pe_rx_payload *payload;
+	u32 count;
 
+	if (id >= WFO_PE_RX_BUFFERS)
+		return;
+	count = pe_rx_mb_read(pe, RTL_AX_RX_IDLE_COUNT * 4);
+	if (count >= WFO_PE_RX_BUFFERS)
+		return;
+	payload = &pe->payloads[id];
 	WRITE_ONCE(*(__le32 *)payload->data, 0);
 	dma_sync_single_for_device(pe->dma_device, payload->dma,
 				   WFO_PE_RX_BUFFER_BYTES, DMA_BIDIRECTIONAL);
 	put_unaligned_le32(id, pe->rx.memory + RTL_AX_RX_IDLE_IDS + count * 4);
+	dma_wmb();
 	pe_rx_mb_write(pe, RTL_AX_RX_IDLE_COUNT * 4, count + 1);
 }
 
@@ -1358,7 +1367,8 @@ static void wfo_rx_tail_recycle(struct wfo_pe *pe)
 
 		if (!id || (s32)((read - get_unaligned_le32(held + 4) - 2) << 1) < 0)
 			continue;
-		wfo_rx_idle_put(pe, id - 1);
+		if (id - 1 < WFO_PE_RX_BUFFERS)
+			wfo_rx_idle_put(pe, id - 1);
 		put_unaligned_le32(0, held);
 	}
 }
@@ -1368,11 +1378,14 @@ static void wfo_rx_work_recycle(struct wfo_pe *pe)
 {
 	u8 *mailbox = pe_rx_mb(pe);
 	u8 *memory = pe->rx.memory;
-	u32 read = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_READ * 4);
-	u32 process = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_PROCESS * 4);
+	u32 read = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_READ * 4) &
+		   (WFO_PE_RX_ENTRIES - 1);
+	u32 process = get_unaligned_le32(mailbox + RTL_AX_RX_WORK_PROCESS * 4) &
+		      (WFO_PE_RX_ENTRIES - 1);
+	unsigned int budget = WFO_PE_RX_ENTRIES;
 
 	wfo_rx_tail_recycle(pe);
-	while (read != process) {
+	while (budget-- && read != process) {
 		u32 owner = get_unaligned_le32(memory + RTL_AX_RX_WORK_STATUS + read * 4);
 		u32 id = get_unaligned_le32(memory + RTL_AX_RX_WORK_IDS + read * 4) &
 			 ~RTL_AX_RX_WORK_OLD;
@@ -1382,14 +1395,16 @@ static void wfo_rx_work_recycle(struct wfo_pe *pe)
 			   (owner & 0x7fffffff) - 2) << 1) < 0) {
 			unsigned int i = get_unaligned_le32(memory + RTL_AX_RX_NI_TAIL) ? 1 : 0;
 
-			put_unaligned_le32(id + 1, memory + RTL_AX_RX_NI_TAIL + i * 8);
-			put_unaligned_le32(owner & 0x7fffffff,
-					   memory + RTL_AX_RX_NI_TAIL + i * 8 + 4);
+			if (id < WFO_PE_RX_BUFFERS) {
+				put_unaligned_le32(id + 1, memory + RTL_AX_RX_NI_TAIL + i * 8);
+				put_unaligned_le32(owner & 0x7fffffff,
+						   memory + RTL_AX_RX_NI_TAIL + i * 8 + 4);
+			}
 		} else if (id < WFO_PE_RX_BUFFERS) {
 			wfo_rx_idle_put(pe, id);
 		}
 		put_unaligned_le32(0, memory + RTL_AX_RX_WORK_STATUS + read * 4);
-		read = (read + 1) & 255;
+		read = (read + 1) & (WFO_PE_RX_ENTRIES - 1);
 	}
 	put_unaligned_le32(read, mailbox + RTL_AX_RX_WORK_READ * 4);
 }
@@ -2034,19 +2049,22 @@ static void wfo_rx_open(struct wfo_pe *pe)
 	dma_wmb();
 }
 
-static void wfo_rx_pause(struct wfo_pe *pe)
+static int wfo_rx_pause(struct wfo_pe *pe)
 {
 	u32 acknowledged, command;
+	int ret;
 
 	if (!READ_ONCE(pe->rx_owned) || !pe->rx.memory)
-		return;
+		return 0;
 	command = pe->rx_command + 2;
 	pe_rx_mb_write(pe, 12, command);
 	dma_wmb();
-	if (!read_poll_timeout(get_unaligned_le32, acknowledged,
-			       acknowledged == command, 10, 100000, false,
-			       pe->rx.memory + PE_PROBE_MAILBOX + 16))
+	ret = read_poll_timeout(get_unaligned_le32, acknowledged,
+				acknowledged == command, 10, 100000, false,
+				pe->rx.memory + PE_PROBE_MAILBOX + 16);
+	if (!ret)
 		pe->rx_command = command;
+	return ret;
 }
 
 static bool wfo_tx_slot_pending(struct wfo_pe *pe, unsigned int macid,
@@ -2074,35 +2092,63 @@ static bool wfo_tx_slot_pending(struct wfo_pe *pe, unsigned int macid,
 static int wfo_flush_key(void *wfo_ctx, unsigned int index)
 {
 	struct wfo_pe *pe = wfo_ctx;
+	unsigned long flags;
 	int ret;
 
 	if (!pe || !READ_ONCE(pe->tx_active))
 		return 0;
+	spin_lock_irqsave(&pe->lock, flags);
+	if (!READ_ONCE(pe->tx_active) || !pe->tx.memory) {
+		spin_unlock_irqrestore(&pe->lock, flags);
+		return 0;
+	}
 	pe_tx_mb_write(pe, 312, pe_tx_mb_read(pe, 312) + 1);
 	dma_wmb();
+	spin_unlock_irqrestore(&pe->lock, flags);
 	ret = wait_event_timeout(pe->wait,
 				 !wfo_tx_slot_pending(pe, 0, IEEE80211_NUM_TIDS,
 						      index, true),
 				 msecs_to_jiffies(1000)) ? 0 : -ETIMEDOUT;
-	pe_tx_mb_write(pe, 312, pe_tx_mb_read(pe, 312) - 1);
-	dma_wmb();
+	spin_lock_irqsave(&pe->lock, flags);
+	if (pe->tx.memory) {
+		u32 cur = pe_tx_mb_read(pe, 312);
+
+		if (cur > 0)
+			pe_tx_mb_write(pe, 312, cur - 1);
+		dma_wmb();
+	}
+	spin_unlock_irqrestore(&pe->lock, flags);
 	return ret;
 }
 
 static void wfo_flush(void *wfo_ctx, bool drop)
 {
 	struct wfo_pe *pe = wfo_ctx;
+	unsigned long flags;
 
 	if (!pe || !READ_ONCE(pe->tx_active) || drop)
 		return;
+	spin_lock_irqsave(&pe->lock, flags);
+	if (!READ_ONCE(pe->tx_active) || !pe->tx.memory) {
+		spin_unlock_irqrestore(&pe->lock, flags);
+		return;
+	}
 	pe_tx_mb_write(pe, 312, pe_tx_mb_read(pe, 312) + 1);
 	dma_wmb();
+	spin_unlock_irqrestore(&pe->lock, flags);
 	wait_event_timeout(pe->wait,
 			   !wfo_tx_slot_pending(pe, 0, IEEE80211_NUM_TIDS,
 						0, false),
 			   msecs_to_jiffies(500));
-	pe_tx_mb_write(pe, 312, pe_tx_mb_read(pe, 312) - 1);
-	dma_wmb();
+	spin_lock_irqsave(&pe->lock, flags);
+	if (pe->tx.memory) {
+		u32 cur = pe_tx_mb_read(pe, 312);
+
+		if (cur > 0)
+			pe_tx_mb_write(pe, 312, cur - 1);
+		dma_wmb();
+	}
+	spin_unlock_irqrestore(&pe->lock, flags);
 }
 
 static void wfo_tx_slots_release(struct wfo_pe *pe)
@@ -2129,20 +2175,27 @@ static void wfo_tx_slots_release(struct wfo_pe *pe)
 	}
 }
 
-static void wfo_rx_context_stop(struct wfo_pe *pe)
+static int wfo_rx_context_stop(struct wfo_pe *pe)
 {
 	u8 *mailbox = pe_rx_mb(pe);
 	u8 *tx_mailbox = pe_tx_mb(pe);
 	unsigned int i;
+	int pause_ret, stop_ret;
 
 	if (!READ_ONCE(pe->rx_owned))
-		return;
-	wfo_rx_pause(pe);
-	pe_probe_stop(&pe->rx);
+		return 0;
+	pause_ret = wfo_rx_pause(pe);
+	stop_ret = pe_probe_stop(&pe->rx);
 	WRITE_ONCE(pe->rx_owned, false);
 	wfo_sync_host_state(pe);
 
 	cancel_delayed_work_sync(&pe->work);
+	if (stop_ret) {
+		dev_err(pe->host_dma_dev,
+			"wfo radio%u PE0 RX stop failed (pause=%d stop=%d); skipping live ring recycle\n",
+			pe->slot, pause_ret, stop_ret);
+		return stop_ret;
+	}
 	for (i = 0; i < 8 && get_unaligned_le32(tx_mailbox + 296) !=
 			     get_unaligned_le32(tx_mailbox + 292); i++)
 		wfo_rx_forward_drain(pe);
@@ -2166,6 +2219,7 @@ static void wfo_rx_context_stop(struct wfo_pe *pe)
 	for (i = 0; i < 2; i++)
 		pe->dfs_epoch[i] = get_unaligned_le32((i ? tx_mailbox : mailbox) +
 						      (RTL_AX_PE_DFS_EPOCH + i) * 4);
+	return pause_ret;
 }
 
 static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
@@ -3512,6 +3566,11 @@ static void wfo_sta_remove(void *wfo_ctx, u8 macid)
 	if (!pe || !READ_ONCE(pe->tx_active) || !macid ||
 	    macid >= RTL9617C_WFO_MAX_MACIDS)
 		return;
+	mutex_lock(&pe->state_lock);
+	if (!READ_ONCE(pe->tx_active)) {
+		mutex_unlock(&pe->state_lock);
+		return;
+	}
 	wfo_bfee_set_peer(pe, macid, (struct wfo_pe_bfee_params){});
 	wfo_route_peer(pe, macid, false);
 	if (test_and_clear_bit(macid, pe->preload_peers)) {
@@ -3539,6 +3598,7 @@ static void wfo_sta_remove(void *wfo_ctx, u8 macid)
 	pe->uplink_pending_tids[macid] = 0;
 	mutex_unlock(&pe->uplink_lock);
 	wfo_peer_tables_clear(pe, macid);
+	mutex_unlock(&pe->state_lock);
 }
 
 static void wfo_sta_assoc(void *wfo_ctx,
@@ -3783,6 +3843,7 @@ static void wfo_vif_down(void *wfo_ctx,
 	if (!pe || !vif)
 		return;
 
+	mutex_lock(&pe->state_lock);
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
 		bool match = vif->netdev ?
 			     (pe->peer_netdev[macid] == vif->netdev) :
@@ -3804,6 +3865,7 @@ static void wfo_vif_down(void *wfo_ctx,
 			dma_wmb();
 		}
 		pe->peer_wifi_id[macid] = 0;
+		pe->peer_netdev[macid] = NULL;
 		mutex_unlock(&pe->uplink_lock);
 	}
 
@@ -3833,17 +3895,20 @@ static void wfo_vif_down(void *wfo_ctx,
 			eth_zero_addr(pe->tx.memory + PE_PROBE_MAILBOX + 64);
 		dma_wmb();
 	}
+	mutex_unlock(&pe->state_lock);
 }
 
-static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
+static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio)
 {
 	DECLARE_BITMAP(preload_save, RTL9617C_WFO_MAX_MACIDS);
 	DECLARE_BITMAP(swd_save, RTL9617C_WFO_MAX_MACIDS);
 	unsigned long flags;
 	unsigned int macid;
 	u32 last;
-	int ret;
+	int ret, rx_stop_err, tx_stop_err = 0;
+	bool rx_dma_safe, tx_dma_safe;
 
+	mutex_lock(&pe->state_lock);
 	pe->host_ops->quiesce_irq_napi(pe->host_ctx);
 
 	WRITE_ONCE(pe->attached, false);
@@ -3889,11 +3954,11 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 	/* Stop both PE0 (RX) and PE1 (TX) and detach shared IRQs before
 	 * cancelling deferred work or releasing any SKBs / DMA buffers.
 	 */
-	wfo_rx_context_stop(pe);
+	rx_stop_err = wfo_rx_context_stop(pe);
 	if (READ_ONCE(pe->tx_active)) {
 		WRITE_ONCE(pe->tx_active, false);
 		wfo_sync_host_state(pe);
-		pe_probe_stop(&pe->tx);
+		tx_stop_err = pe_probe_stop(&pe->tx);
 	}
 	wfo_event_release(pe);
 	cancel_delayed_work_sync(&pe->work);
@@ -3909,17 +3974,50 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 	/* Drains and stops NI VP DMA / L3QM before RX/TX buffers are freed. */
 	wfo_ni_release(pe);
 
-	wfo_tx_slots_release(pe);
-	wfo_tx_dma_free(pe);
-	wfo_rx_buffers_free(pe);
+	rx_dma_safe = (rx_stop_err == 0);
+	tx_dma_safe = (tx_stop_err == 0);
+	if (freeing_radio) {
+		/* Halt PE core immediately if we are the last user while
+		 * pe->dma_device is still alive, before freeing secondary DMA. */
+		if (pe_probe_quiesce_for_free(&pe->rx))
+			rx_dma_safe = true;
+		if (pe_probe_quiesce_for_free(&pe->tx))
+			tx_dma_safe = true;
+	}
+
+	if (tx_dma_safe) {
+		wfo_tx_slots_release(pe);
+		wfo_tx_dma_free(pe);
+	} else {
+		dev_err(pe->host_dma_dev,
+			"wfo radio%u PE1 TX stop failed (%d); retaining TX DMA buffers to avoid live DMA UAF\n",
+			pe->slot, tx_stop_err);
+		pe->tx_ring = NULL;
+		pe->tx_pages = NULL;
+		pe->tx_headers = NULL;
+	}
+	if (rx_dma_safe) {
+		wfo_rx_buffers_free(pe);
+	} else {
+		dev_err(pe->host_dma_dev,
+			"wfo radio%u PE0 RX stop failed (%d); retaining RX DMA buffers to avoid live DMA UAF\n",
+			pe->slot, rx_stop_err);
+		pe->payloads = NULL;
+		pe->rx_addresses = NULL;
+		pe->rx_descriptors = NULL;
+		pe->rpq_descriptors = NULL;
+		pe->rpq_buffers = NULL;
+	}
 	if (pe->pe_forward) {
-		dma_free_coherent(pe->dma_device, WFO_PE_FORWARD_BYTES,
-				  pe->pe_forward, pe->pe_forward_dma);
+		if (rx_dma_safe && tx_dma_safe)
+			dma_free_coherent(pe->dma_device, WFO_PE_FORWARD_BYTES,
+					  pe->pe_forward, pe->pe_forward_dma);
 		pe->pe_forward = NULL;
 	}
 	if (pe->uplink_states) {
-		dma_free_coherent(pe->dma_device, SZ_128K,
-				  pe->uplink_states, pe->uplink_states_dma);
+		if (rx_dma_safe)
+			dma_free_coherent(pe->dma_device, SZ_128K,
+					  pe->uplink_states, pe->uplink_states_dma);
 		pe->uplink_states = NULL;
 	}
 	pe->pool_initialized = false;
@@ -3982,6 +4080,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host)
 			wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
 	}
 	pe->host_ops->wake_queues(pe->host_ctx);
+	mutex_unlock(&pe->state_lock);
 }
 
 static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
@@ -4010,6 +4109,7 @@ static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
 	pe->slot = info->slot;
 
 	spin_lock_init(&pe->lock);
+	mutex_init(&pe->state_lock);
 	mutex_init(&pe->uplink_lock);
 	init_waitqueue_head(&pe->wait);
 	INIT_DELAYED_WORK(&pe->work, wfo_pe_work);
@@ -4098,8 +4198,12 @@ static void wfo_free_radio(void *wfo_ctx)
 
 	if (!pe)
 		return;
-	if (READ_ONCE(pe->attached))
-		wfo_cleanup(pe, true);
+	if (READ_ONCE(pe->attached)) {
+		wfo_cleanup(pe, true, true);
+	} else {
+		pe_probe_quiesce_for_free(&pe->rx);
+		pe_probe_quiesce_for_free(&pe->tx);
+	}
 	cancel_delayed_work_sync(&pe->traffic_work);
 	cancel_delayed_work_sync(&pe->credit_poll);
 	tasklet_kill(&pe->tx_tasklet);
@@ -4222,7 +4326,7 @@ static int wfo_attach(void *wfo_ctx)
 err:
 	dev_err(pe->host_dma_dev, "RTL9617C PE WFO attach failed on radio%u: %d\n",
 		pe->slot, ret);
-	wfo_cleanup(pe, !hw_taken);
+	wfo_cleanup(pe, !hw_taken, false);
 	return ret;
 err_alloc:
 	dev_err(pe->host_dma_dev,
@@ -4249,7 +4353,7 @@ static void wfo_detach(void *wfo_ctx, bool restore_host)
 
 	if (!pe || !READ_ONCE(pe->attached))
 		return;
-	wfo_cleanup(pe, restore_host);
+	wfo_cleanup(pe, restore_host, false);
 }
 
 static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
@@ -4262,6 +4366,7 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 		seq_printf(m, "pe_enable: %u (inactive)\n", rtw89_pe_enable);
 		return 0;
 	}
+	mutex_lock(&pe->state_lock);
 	primary_vif = wfo_vif_select_primary(pe);
 	for (i = 0; i < ARRAY_SIZE(pe->vifs); i++) {
 		if (pe->vifs[i].valid)
@@ -4398,10 +4503,11 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 				   pe->vifs[i].addr, pe->vifs[i].wifi_id);
 		}
 		for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
-			u8 *p = pe->tx.memory + 0xd000 + macid * 32;
+			u8 *p;
 
-			if (!pe->peer_authorized[macid])
+			if (!pe->peer_authorized[macid] || !pe->tx.memory)
 				continue;
+			p = pe->tx.memory + 0xd000 + macid * 32;
 			seq_printf(m, "peer[%u]: %pM vif=%s wid=%u ni=%u ul=%08x rate=%08x ra=%03x bw=%u asleep=%u ba0=%u preload=%u swd=%u caps=%08x w3=%08x w4=%08x w5=%08x amsdu=%08x tx_mbps=%u rx_mbps=%u\n",
 				   macid, pe->tx.memory + 0xe400 + macid * 8,
 				   pe->peer_netdev[macid] ? pe->peer_netdev[macid]->name : "none",
@@ -4423,8 +4529,20 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 				   pe->traffic[macid].rx_kbits >> 10);
 		}
 	}
+	mutex_unlock(&pe->state_lock);
 	return 0;
 }
+
+static int wfo_reboot_notify(struct notifier_block *nb,
+			     unsigned long action, void *data)
+{
+	pe_probe_halt_all();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block wfo_reboot_nb = {
+	.notifier_call = wfo_reboot_notify,
+};
 
 static const struct rtl9617c_wfo_backend_ops rtl9617c_wfo_ops = {
 	.owner = THIS_MODULE,
@@ -4455,12 +4573,20 @@ static const struct rtl9617c_wfo_backend_ops rtl9617c_wfo_ops = {
 
 static int __init rtl9617c_wfo_init(void)
 {
-	return rtl9617c_wfo_register_backend(&rtl9617c_wfo_ops);
+	int ret;
+
+	register_reboot_notifier(&wfo_reboot_nb);
+	ret = rtl9617c_wfo_register_backend(&rtl9617c_wfo_ops);
+	if (ret)
+		unregister_reboot_notifier(&wfo_reboot_nb);
+	return ret;
 }
 
 static void __exit rtl9617c_wfo_exit(void)
 {
 	rtl9617c_wfo_unregister_backend(&rtl9617c_wfo_ops);
+	unregister_reboot_notifier(&wfo_reboot_nb);
+	pe_probe_halt_all();
 }
 
 module_init(rtl9617c_wfo_init);
